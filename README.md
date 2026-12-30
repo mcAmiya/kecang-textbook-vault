@@ -17,7 +17,7 @@ go test ./... -count=1
 mkdir -p dist
 go build -trimpath -ldflags="-s -w" -o dist/kecang ./local-app
 # 本地源码构建没有内置快照和线上地址，首次需要指定自己的课迹签名目录
-./dist/kecang -catalog https://<你的 GitHub 用户名>.github.io/keji-textbook-index/data/catalog.bundle.json
+./dist/kecang -catalog https://mcAmiya.github.io/keji-textbook-index/data/catalog.bundle.json
 ```
 
 请用编译后的程序扫码登录和下载，不要用 `go run` 登录：`go run` 的临时二进制会被清理，凭据也会随临时目录一起消失。
@@ -27,7 +27,7 @@ go build -trimpath -ldflags="-s -w" -o dist/kecang ./local-app
 也可以临时指定另一个签名课迹目录；它只对本次运行生效，成功获取后会成为新的缓存来源。**任何来源都必须通过内置公钥验签**；远端目录还必须使用 HTTPS，且发布时间不能比程序内置快照或本机已验证缓存更旧：
 
 ```bash
-KECANG_CATALOG_URL=https://<你的 GitHub 用户名>.github.io/keji-textbook-index/data/catalog.bundle.json ./dist/kecang
+KECANG_CATALOG_URL=https://mcAmiya.github.io/keji-textbook-index/data/catalog.bundle.json ./dist/kecang
 # 或者使用本地签名包（只验签和防回滚，不发在线更新请求、不写缓存）
 ./dist/kecang -catalog ./catalog.bundle.json
 ```
@@ -38,7 +38,7 @@ KECANG_CATALOG_URL=https://<你的 GitHub 用户名>.github.io/keji-textbook-ind
 
 ```bash
 go build -trimpath -ldflags="-s -w \
-  -X main.defaultCatalogURL=https://<你的 GitHub 用户名>.github.io/keji-textbook-index/data/catalog.bundle.json" \
+  -X main.defaultCatalogURL=https://mcAmiya.github.io/keji-textbook-index/data/catalog.bundle.json" \
   -o dist/kecang ./local-app
 ```
 
@@ -118,7 +118,7 @@ go build -trimpath -ldflags="-s -w \
 - Linux：x64 / arm64
 - Windows：x64 / arm64
 
-同时也可手动运行工作流，只生成 Actions 构建产物。工作流分两阶段：`prepare` 从 `https://<仓库所有者>.github.io/keji-textbook-index/data/catalog.bundle.json` 下载当前签名包并用固定公钥验签，把这份“发版当时”的快照作为小 artifact 传给六个平台的 `build`；`build` 只把验签结果覆盖到本地占位文件、嵌入二进制的发布快照区，再把同一个 Pages 地址编进 `defaultCatalogURL`，无需每个平台重复下载。产物默认只使用自己 GitHub 所有者名下的课迹 Pages，不使用任何第三方镜像或提交者可替换的 URL。若你改变了 Pages 地址规则（例如自定义域名），需要在 `release.yml` 中显式同步。仓库里的占位快照是 `{}`，所以从源码直接构建不会意外带上一份旧目录；token、目录缓存和运行状态都不会被提交，也不进入构建产物。
+同时也可手动运行工作流，只生成 Actions 构建产物。工作流分两阶段：`prepare` 从 `https://mcAmiya.github.io/keji-textbook-index/data/catalog.bundle.json` 下载当前签名包并用固定公钥验签，把这份“发版当时”的快照作为小 artifact 传给六个平台的 `build`；`build` 只把验签结果覆盖到本地占位文件、嵌入二进制的发布快照区，再把同一个 Pages 地址编进 `defaultCatalogURL`，无需每个平台重复下载。产物默认只使用自己 GitHub 所有者名下的课迹 Pages，不使用任何第三方镜像或提交者可替换的 URL。若你改变了 Pages 地址规则（例如自定义域名），需要在 `release.yml` 中显式同步。仓库里的占位快照是 `{}`，所以从源码直接构建不会意外带上一份旧目录；token、目录缓存和运行状态都不会被提交，也不进入构建产物。
 
 ## 目录结构
 
