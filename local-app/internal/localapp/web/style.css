@@ -25,6 +25,13 @@
   --cover-shadow: 0 2px 8px rgba(22, 48, 40, .13);
   --detail-cover-shadow: 0 6px 18px rgba(22, 48, 40, .15);
 
+  /* 三态主题切换：与课迹共用同一套语义色，避免两端控件各自偏色 */
+  --theme-track: #f3f6f4;
+  --theme-border: #d5ded9;
+  --theme-hover: #e1e9e4;
+  --theme-active-bg: #eaf2ff;
+  --theme-active-ink: #245fa8;
+
   /* 表面与交互 */
   --header-bg: rgba(255, 255, 255, .96);
   --surface: #fff;
@@ -119,19 +126,21 @@
   --update-notes-bg: #fbfdfb;
   --update-notes-border: #d9e5dd;
 
-  /* 底部批量栏（深浅色都保持深绿底 + 金色主按钮） */
-  --batch-bg: #122c25;
-  --batch-ink: #f4f7f4;
-  --batch-muted: rgba(236, 243, 238, .68);
-  --batch-border: rgba(255, 255, 255, .12);
-  --batch-primary-bg: #e5c27d;
-  --batch-primary-hover: #f0d08f;
-  --batch-primary-ink: #14362b;
-  --batch-shadow: 0 12px 36px rgba(7, 25, 19, .3);
-  --batch-review-bg: rgba(255, 255, 255, .08);
-  --batch-review-hover: rgba(255, 255, 255, .16);
-  --batch-review-border: rgba(255, 255, 255, .16);
-  --batch-count-bg: rgba(229, 194, 125, .18);
+  /* 底部批量栏：浅色用浅绿浮层 + 深绿主按钮；深色保留深绿底 + 金色主按钮 */
+  --batch-bg: #f5f9f7;
+  --batch-border: #cfded7;
+  --batch-ink: #173c31;
+  --batch-muted: #5e7468;
+  --batch-primary-bg: #123c31;
+  --batch-primary-hover: #0b2b23;
+  --batch-primary-ink: #fff;
+  --batch-shadow: 0 14px 38px rgba(18, 60, 49, .16), 0 2px 8px rgba(18, 60, 49, .06);
+  --batch-review-bg: #fff;
+  --batch-review-hover: #e9f1ed;
+  --batch-review-border: #cbdad2;
+  --batch-review-ink: #173c31;
+  --batch-count-bg: #eaf2ff;
+  --batch-count-ink: #245fa8;
 
   --serif: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -159,6 +168,12 @@ html[data-theme="dark"] {
   --toast-shadow: 0 10px 30px rgba(0, 0, 0, .45);
   --cover-shadow: 0 2px 10px rgba(0, 0, 0, .4);
   --detail-cover-shadow: 0 6px 18px rgba(0, 0, 0, .45);
+
+  --theme-track: #111a17;
+  --theme-border: #33453d;
+  --theme-hover: #1f2b27;
+  --theme-active-bg: #1c3149;
+  --theme-active-ink: #8db9f5;
 
   --header-bg: rgba(15, 22, 19, .94);
   --surface: #151e1a;
@@ -258,11 +273,13 @@ html[data-theme="dark"] {
   --batch-primary-bg: #e5c27d;
   --batch-primary-hover: #f0d08f;
   --batch-primary-ink: #14362b;
-  --batch-shadow: 0 12px 36px rgba(0, 0, 0, .5);
+  --batch-shadow: 0 12px 36px rgba(0, 0, 0, .45);
   --batch-review-bg: rgba(255, 255, 255, .08);
   --batch-review-hover: rgba(255, 255, 255, .16);
   --batch-review-border: rgba(255, 255, 255, .16);
+  --batch-review-ink: #f4f7f4;
   --batch-count-bg: rgba(229, 194, 125, .18);
+  --batch-count-ink: #e5c27d;
 }
 
 * { box-sizing: border-box; }
@@ -506,7 +523,7 @@ kbd { display: inline-block; min-width: 20px; padding: 0 5px; border: 1px solid 
   border: 1px solid var(--batch-review-border);
   border-radius: 8px;
   background: var(--batch-review-bg);
-  color: var(--batch-ink);
+  color: var(--batch-review-ink);
   cursor: pointer;
   font-size: .76rem;
   font-weight: 600;
@@ -522,7 +539,7 @@ kbd { display: inline-block; min-width: 20px; padding: 0 5px; border: 1px solid 
   padding: 0 4px;
   border-radius: 999px;
   background: var(--batch-count-bg);
-  color: var(--batch-primary-bg);
+  color: var(--batch-count-ink);
   font-size: .66rem;
   font-weight: 700;
   line-height: 1;
@@ -729,9 +746,9 @@ body.has-selection .site-footer { padding-bottom: 86px; }
   gap: 2px;
   flex-shrink: 0;
   padding: 3px;
-  border: 1px solid var(--account-border);
+  border: 1px solid var(--theme-border);
   border-radius: 999px;
-  background: var(--surface-tint);
+  background: var(--theme-track);
 }
 .theme-option {
   display: inline-flex;
@@ -751,8 +768,8 @@ body.has-selection .site-footer { padding-bottom: 86px; }
   transition: color .15s ease, background .15s ease;
 }
 .theme-option svg { flex: 0 0 14px; }
-.theme-option:hover { color: var(--ink); background: var(--surface-muted); }
-.theme-option[aria-pressed="true"] { color: var(--blue); background: var(--blue-soft); }
+.theme-option:hover { color: var(--ink); background: var(--theme-hover); }
+.theme-option[aria-pressed="true"] { color: var(--theme-active-ink); background: var(--theme-active-bg); }
 
 .account-chip {
   display: inline-flex;
