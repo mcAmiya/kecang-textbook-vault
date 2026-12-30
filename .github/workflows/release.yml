@@ -9,8 +9,46 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Fetch and verify signed catalogue snapshot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Always fetch from the Pages site owned by the repository owner. TLS
+      # protects transport; the Ed25519 signature against the public key
+      # pinned in this binary protects the snapshot even if the Pages repo or
+      # its deployment is compromised without the separate signing key.
+      - name: Download the 课迹 signed catalogue
+        env:
+          CATALOG_URL: https://${{ github.repository_owner }}.github.io/keji-textbook-index/data/catalog.bundle.json
+        run: |
+          set -euo pipefail
+          mkdir -p snapshot
+          curl --fail --location --silent --show-error \
+            --connect-timeout 10 --max-time 90 \
+            --retry 4 --retry-delay 3 --retry-all-errors \
+            --output snapshot/catalog.bundle.json "${CATALOG_URL}"
+          test -s snapshot/catalog.bundle.json
+
+      - name: Verify snapshot signature with the pinned release key
+        run: go run ./local-app/cmd/verify-catalog -bundle snapshot/catalog.bundle.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-catalog-snapshot
+          path: snapshot/catalog.bundle.json
+          if-no-files-found: error
+          retention-days: 3
+
   build:
     name: ${{ matrix.goos }}-${{ matrix.goarch }}
+    needs: prepare
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -48,6 +86,22 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Download the verified snapshot produced once by prepare
+        uses: actions/download-artifact@v8
+        with:
+          name: release-catalog-snapshot
+          path: snapshot
+
+      # The checked-in placeholder is empty. Only the verified, time-stamped
+      # bundle from prepare is embedded for first run / offline fallback; a
+      # source build never gets a stale built-in catalogue.
+      - name: Embed signed snapshot in the build checkout only
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp snapshot/catalog.bundle.json local-app/releasesnapshot/catalog.bundle.json
+          go run ./local-app/cmd/verify-catalog -bundle local-app/releasesnapshot/catalog.bundle.json
+
       - name: Test
         run: go test ./... -count=1
 
@@ -57,7 +111,7 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
-          CATALOG_URL: https://${{ github.repository_owner }}.github.io/keji-textbook-index/data/catalog.json
+          CATALOG_URL: https://${{ github.repository_owner }}.github.io/keji-textbook-index/data/catalog.bundle.json
         run: |
           set -euo pipefail
           name="kecang-${GOOS}-${GOARCH}"
@@ -88,6 +142,7 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+          pattern: kecang-*
 
       - name: Create GitHub Release
         env:

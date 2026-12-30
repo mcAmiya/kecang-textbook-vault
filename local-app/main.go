@@ -1,6 +1,9 @@
 // Command textbook-app opens a loopback-only browser interface for the local
 // metadata catalogue. It can show the official QR login and fetch PDFs on
-// demand; it never serves the token or stores a PDF in this repository.
+// demand; it never serves the token or stores a PDF in this repository. The
+// catalogue is read from a signed 课迹 bundle: releases embed a verified
+// snapshot for the first/offline launch, while every launch still checks for
+// a newer signed revision and keeps it in an encrypted local cache.
 package main
 
 import (
@@ -15,7 +18,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"syscall"
 	"time"
 
@@ -24,8 +26,8 @@ import (
 )
 
 // defaultCatalogURL is injected by the release workflow with the GitHub Pages
-// address of the companion 课迹 repository. The catalogue is always fetched
-// and verified at startup; no snapshot is compiled into this binary.
+// address of the same owner's 课迹 repository. Source builds leave it empty
+// and must pass -catalog once; later launches remember the cached source.
 var defaultCatalogURL string
 
 func main() {
@@ -48,7 +50,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	catalogSource := flag.String("catalog", "", "课迹公开目录 catalog.json 的 URL 或路径（省略时使用发布地址或上次缓存的来源）")
+	catalogSource := flag.String("catalog", "", "课迹签名目录 catalog.bundle.json 的 HTTPS 地址或本地路径（省略时使用发布地址或上次缓存的来源）")
 	catalogCache := flag.String("cache", defaultCatalogCache, "课迹目录的加密缓存路径")
 	tokenPath := flag.String("token", defaultToken, "本机扫码凭据路径（不会通过网页返回）")
 	outDir := flag.String("out", filepath.Join(home, "Downloads", "kecang"), "PDF 下载目录")
@@ -74,7 +76,7 @@ func run() error {
 	if source == "" {
 		source = defaultCatalogURL
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	loaded, loadErr := localapp.LoadCatalogCached(ctx, *catalogCache, source, nil)
 	cancel()
 	if loadErr != nil {
@@ -102,20 +104,14 @@ func run() error {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	fmt.Printf("课藏 · 从课迹目录按需取回官方教材\n")
+	fmt.Printf("课藏 · 只看签名目录，按需取回官方教材\n")
 	fmt.Printf("打开：%s\n", pageURL)
-	catalogStatus := "已从课迹更新并加密保存"
-	if !strings.HasPrefix(loaded.URL, "http://") && !strings.HasPrefix(loaded.URL, "https://") {
-		catalogStatus = "本地文件（不检查在线更新、不写入缓存）"
-	} else if loaded.Offline {
-		catalogStatus = "网络不可用，使用通过完整性校验的本地加密缓存"
-	} else if loaded.NotModified {
-		catalogStatus = "已检查更新，课迹目录未变化"
-	} else if !loaded.Updated {
-		catalogStatus = "已检查更新，目录内容未变化"
+	fmt.Printf("目录：%s（%s；快照 %s，%d 本教材）\n", loaded.URL, catalogStatusText(loaded), catalog.GeneratedAt, len(catalog.Books))
+	if loaded.Notice != "" {
+		fmt.Printf("说明：%s\n", loaded.Notice)
 	}
-	fmt.Printf("目录：%s（%s；快照 %s，%d 本教材）\n", loaded.URL, catalogStatus, catalog.GeneratedAt, len(catalog.Books))
-	fmt.Printf("目录缓存：%s（仅本机可读；每次启动都会向课迹检查更新）\n", *catalogCache)
+	fmt.Printf("目录校验：已通过课迹发布者签名；来源=%s，SHA-256=%s\n", loaded.Origin, loaded.SHA256)
+	fmt.Printf("目录缓存：%s（本机加密且每次使用前验签；每次启动都会向课迹检查更新）\n", *catalogCache)
 	fmt.Printf("下载：%s\n", app.OutputDir())
 	fmt.Printf("凭据：%s（只保存在本机；网页不会返回其内容）\n", app.TokenPath())
 	fmt.Println("按 Ctrl+C 退出。登录与下载只从本机页面发起。")
@@ -140,6 +136,42 @@ func run() error {
 		return err
 	}
 	return nil
+}
+
+func catalogStatusText(loaded *localapp.CatalogLoadResult) string {
+	switch loaded.Origin {
+	case "file":
+		return "本地签名目录（校验签名；不检查在线更新、不写缓存）"
+	case "embedded":
+		if loaded.Updated {
+			return "校验通过；使用发布时内置的签名目录，已写入加密缓存"
+		}
+		if loaded.Offline {
+			return "网络不可用；使用发布时内置且通过签名校验的目录"
+		}
+		if loaded.Fallback {
+			return "远端目录未采用；使用发布时内置且通过签名校验的目录"
+		}
+		return "已检查远端更新；使用发布时内置且通过签名校验的目录"
+	case "cache":
+		if loaded.Offline {
+			return "网络不可用；使用通过签名与完整性校验的本地加密缓存"
+		}
+		if loaded.Fallback {
+			return "远端目录未采用；使用通过签名与完整性校验的本地加密缓存"
+		}
+		if loaded.NotModified {
+			return "已检查更新；课迹目录未变化（304），使用本地加密缓存"
+		}
+		return "使用通过签名与完整性校验的本地加密缓存"
+	case "remote":
+		if loaded.Updated {
+			return "已从课迹更新；签名校验通过并写入加密缓存"
+		}
+		return "已检查更新；签名校验通过，目录未变化"
+	default:
+		return "已通过课迹发布者签名校验"
+	}
 }
 
 func openBrowser(rawURL string) error {
