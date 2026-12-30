@@ -518,7 +518,7 @@ func TestDownloadRejectsProtectedItemsBeforeSideEffects(t *testing.T) {
 		profileCalls.Add(1)
 		return smartedu.Profile{}, smartedu.ErrUnauthorized
 	}
-	assertBlocked(http.StatusUnauthorized, "login_required")
+	assertBlocked(http.StatusUnauthorized, "login_expired")
 	if profileCalls.Load() != 1 {
 		t.Fatalf("expired credentials profile calls = %d, want 1", profileCalls.Load())
 	}

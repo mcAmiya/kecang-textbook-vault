@@ -94,6 +94,7 @@
   let auth = { logged_in: false, login: { status: "idle", message: "" } };
   let authEpoch = 0;
   let pollTimer = 0;
+  let reauthPrompted = false;
   let loginBusy = false;
   let logoutBusy = false;
   let downloadBusy = false;
@@ -707,8 +708,12 @@
     else qrImage.removeAttribute("src");
     byId("login-message").textContent = login.message || "点击下方按钮，获取官方登录二维码。";
     const warning = byId("auth-warning");
-    warning.hidden = !auth.check_failed;
-    warning.textContent = auth.check_failed ? "暂时无法验证登录状态，可能是网络波动；可以重新检查，或重新扫码登录。历史版本需确认登录后才能取回。" : "";
+    warning.hidden = !auth.reauth_required && !auth.check_failed;
+    warning.textContent = auth.reauth_required
+      ? "官方登录已过期或已失效，旧凭据已从本机移除。请重新用官方 App 扫码登录后再取回历史版本。"
+      : auth.check_failed
+        ? "暂时无法验证登录状态，可能是网络波动；可以重新检查，或重新扫码登录。历史版本需确认登录后才能取回。"
+        : "";
     const busy = ["starting", "waiting", "scanned"].includes(login.status);
     const button = byId("login-button");
     button.disabled = busy || loginBusy;
@@ -725,7 +730,7 @@
     accountButton.classList.toggle("is-logged-in", logged);
     byId("account-name").textContent = "登录";
     byId("account-name").hidden = logged;
-    accountButton.setAttribute("aria-label", logged ? "官方账号已登录，打开账户" : "登录官方账号");
+    accountButton.setAttribute("aria-label", logged ? "官方账号已登录，打开账户" : auth.reauth_required ? "官方登录已失效，打开重新扫码登录" : "登录官方账号");
     const guestIcon = byId("account-guest-icon");
     const headerAvatar = byId("account-avatar");
     const headerFallback = byId("account-avatar-fallback");
@@ -760,6 +765,14 @@
       if (epoch !== authEpoch) return null;
       auth = data && typeof data === "object" ? data : { logged_in: false, login: { status: "idle", message: "" } };
       renderAuth();
+      if (auth.logged_in) {
+        reauthPrompted = false;
+      } else if (auth.reauth_required && !reauthPrompted) {
+        reauthPrompted = true;
+        batchFeedback = (auth.login && auth.login.message) || "官方登录已过期或已失效，请重新扫码登录。";
+        updateBatchBar();
+        if (!byId("account-dialog").open) openAccountDialog();
+      }
       return auth;
     } catch (_) {
       if (epoch !== authEpoch) return null;
@@ -811,7 +824,8 @@
       authEpoch += 1;
       window.clearTimeout(pollTimer);
       pollTimer = 0;
-      auth = { logged_in: false, user: undefined, check_failed: false, login: { status: "idle", message: "已退出登录，请重新扫码。" } };
+      reauthPrompted = false;
+      auth = { logged_in: false, user: undefined, check_failed: false, reauth_required: false, login: { status: "idle", message: "已退出登录，请重新扫码。" } };
       showToast("已退出登录，本机凭据已删除。");
     } catch (error) {
       warning.textContent = error.message || "退出失败，请稍后重试。";
@@ -880,9 +894,11 @@
           return;
         }
         if (!current.logged_in) {
-          batchFeedback = current.check_failed
-            ? "暂时无法验证官方登录状态，本次没有下载任何文件，请稍后重试。"
-            : "所选版本需要登录官方账号，请先用官方 App 扫码登录后再取回。";
+          batchFeedback = current.reauth_required
+            ? "官方登录已过期或已失效，请重新扫码登录后再取回。"
+            : current.check_failed
+              ? "暂时无法验证官方登录状态，本次没有下载任何文件，请稍后重试。"
+              : "所选版本需要登录官方账号，请先用官方 App 扫码登录后再取回。";
           updateBatchBar();
           if (!current.check_failed) openAccountDialog();
           return;
@@ -930,6 +946,16 @@
       renderBooks();
       renderSelectionPanel();
       updateBatchBar();
+      if (data.reauth_required) {
+        await refreshAuth();
+        batchFeedback = data.auth_error || "官方登录已过期或已失效，请重新扫码登录后再取回剩余版本。";
+        updateBatchBar();
+        if (!byId("account-dialog").open) openAccountDialog();
+        if (results.some((result) => result && result.ok)) {
+          showToast("已取回部分文件；官方登录已失效，请重新扫码后再取回剩余版本。");
+        }
+        return;
+      }
       openResult(data, items);
     } finally {
       downloadBusy = false;

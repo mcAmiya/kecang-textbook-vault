@@ -97,10 +97,11 @@ type loginSession struct {
 }
 
 type authStatus struct {
-	LoggedIn    bool         `json:"logged_in"`
-	Login       loginSession `json:"login"`
-	User        *userProfile `json:"user,omitempty"`
-	CheckFailed bool         `json:"check_failed,omitempty"`
+	LoggedIn       bool         `json:"logged_in"`
+	Login          loginSession `json:"login"`
+	User           *userProfile `json:"user,omitempty"`
+	CheckFailed    bool         `json:"check_failed,omitempty"`
+	ReauthRequired bool         `json:"reauth_required,omitempty"`
 }
 
 // userProfile is the complete set of account data that may cross into the
@@ -152,11 +153,17 @@ type App struct {
 	saveFn     func(string, *smartedu.Credentials) error
 	loginFn    func(context.Context, smartedu.LoginOptions) (*smartedu.Credentials, error)
 	profileFn  func(context.Context, *smartedu.Credentials) (smartedu.Profile, error)
+	refreshFn  func(context.Context, *smartedu.Credentials) (*smartedu.Credentials, error)
 	downloadFn func(context.Context, string, string, string, *http.Client) (smartedu.DownloadResult, error)
+	removeFn   func(string) error
+	nowFn      func() time.Time
 
-	mu            sync.Mutex
-	login         loginSession
-	loginSequence uint64
+	credentialMu   sync.Mutex
+	refreshMu      sync.Mutex
+	mu             sync.Mutex
+	login          loginSession
+	loginSequence  uint64
+	reauthRequired bool
 }
 
 // New builds a local-only application. Callers should bind the returned
@@ -199,7 +206,14 @@ func New(opts Options) (*App, error) {
 			client.HTTP.Timeout = 15 * time.Second
 			return client.Profile(ctx, creds)
 		},
+		refreshFn: func(ctx context.Context, creds *smartedu.Credentials) (*smartedu.Credentials, error) {
+			client := smartedu.NewClient()
+			client.HTTP.Timeout = 20 * time.Second
+			return client.RefreshCredentials(ctx, creds)
+		},
 		downloadFn: smartedu.Download,
+		removeFn:   os.Remove,
+		nowFn:      time.Now,
 		login:      loginSession{Status: "idle", Message: "尚未开始登录"},
 	}
 	a.catalog = catalogResponse{GeneratedAt: opts.Catalog.GeneratedAt, Taxonomy: opts.Catalog.Taxonomy}
@@ -351,7 +365,7 @@ func (a *App) runLogin(ctx context.Context, sequence uint64) {
 		a.mu.Unlock()
 		return
 	}
-	if err := a.saveFn(a.tokenPath, creds); err != nil {
+	if err := a.writeCredentials(creds); err != nil {
 		a.mu.Unlock()
 		a.setLogin(func(s *loginSession) {
 			s.Status = "error"
@@ -363,6 +377,7 @@ func (a *App) runLogin(ctx context.Context, sequence uint64) {
 	a.login.Status = "success"
 	a.login.QR = ""
 	a.login.Message = "已登录。凭据只保存在这台电脑。"
+	a.reauthRequired = false
 	a.mu.Unlock()
 }
 
@@ -401,21 +416,15 @@ func (a *App) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodGet)
 		return
 	}
-	status := authStatus{Login: a.currentLogin()}
-	creds, err := a.loadFn(a.tokenPath)
-	if err == nil && creds != nil && creds.AccessToken() != "" {
-		profile, err := a.profileFn(r.Context(), creds)
-		switch {
-		case err == nil:
-			status.LoggedIn = true
-			status.User = &userProfile{AvatarURL: profile.AvatarURL}
-		case errors.Is(err, smartedu.ErrUnauthorized):
-			// A stale credential is reported as logged out, never as a
-			// partially logged-in account with unverifiable profile data.
-		default:
-			status.CheckFailed = true
-		}
+	outcome := a.verifySession(r.Context())
+	status := authStatus{
+		LoggedIn: outcome.loggedIn, CheckFailed: outcome.checkFailed,
+		ReauthRequired: a.currentReauthRequired(),
 	}
+	if outcome.loggedIn {
+		status.User = &userProfile{AvatarURL: outcome.profile.AvatarURL}
+	}
+	status.Login = a.currentLogin()
 	writeJSON(w, http.StatusOK, status)
 }
 
@@ -431,8 +440,10 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 		a.loginStop = nil
 	}
 	a.login = loginSession{Status: "idle", Message: "已退出登录，请重新扫码"}
+	a.reauthRequired = false
+	err := a.removeCredentials()
 	a.mu.Unlock()
-	if err := os.Remove(a.tokenPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "退出失败：无法删除本机登录凭据"})
 		return
 	}
@@ -544,22 +555,23 @@ func (a *App) handleDownload(w http.ResponseWriter, r *http.Request) {
 	// versions is blocked atomically while signed out: no partial batch, no
 	// empty folder left behind.
 	if needsLogin {
-		creds, err := a.loadFn(a.tokenPath)
-		if err != nil || creds == nil || creds.AccessToken() == "" || creds.MacKey() == "" {
+		outcome := a.verifySession(r.Context())
+		if outcome.reauth {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
-				"code": "login_required", "error": "所选版本需要登录官方账号，请先在本页右上角扫码登录后再取回",
+				"code": "login_expired", "reauth_required": true,
+				"error": "官方登录已过期或已失效，请重新扫码登录后再取回",
 			})
 			return
 		}
-		if _, err := a.profileFn(r.Context(), creds); err != nil {
-			if errors.Is(err, smartedu.ErrUnauthorized) {
-				writeJSON(w, http.StatusUnauthorized, map[string]any{
-					"code": "login_required", "error": "官方登录已失效，请重新扫码登录后再取回",
-				})
-				return
-			}
+		if outcome.checkFailed {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 				"code": "auth_check_failed", "error": "暂时无法验证官方登录状态，本次没有下载任何文件，请稍后重试",
+			})
+			return
+		}
+		if !outcome.loggedIn {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"code": "login_required", "error": "所选版本需要登录官方账号，请先在本页右上角扫码登录后再取回",
 			})
 			return
 		}
@@ -569,7 +581,12 @@ func (a *App) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	outcomes := make([]downloadOutcome, 0, len(request.Items))
+	reauthRequired := false
+	authError := ""
 	for _, item := range request.Items {
+		if reauthRequired {
+			break
+		}
 		book, opt, ok := a.resolve(item)
 		if !ok {
 			outcomes = append(outcomes, downloadOutcome{
@@ -585,7 +602,67 @@ func (a *App) handleDownload(w http.ResponseWriter, r *http.Request) {
 			outcomes = append(outcomes, out)
 			continue
 		}
+		if !opt.Public {
+			// Re-check the local session before every protected item. This does
+			// not hit the network unless the token is due for refresh; it lets a
+			// long batch switch to the freshly persisted token mid-way.
+			creds, _, sessionErr := a.sessionCredentials(r.Context())
+			if sessionErr != nil {
+				_ = os.Remove(outPath)
+				if errors.Is(sessionErr, smartedu.ErrLoginRequired) {
+					reauthRequired = true
+					authError = "官方登录已过期或已失效，请重新扫码登录后再取回剩余版本"
+				} else {
+					out.Error = "暂时无法验证官方登录状态，请稍后重试"
+					outcomes = append(outcomes, out)
+				}
+				continue
+			}
+			if creds == nil {
+				_ = os.Remove(outPath)
+				reauthRequired = true
+				authError = "已退出登录，请重新扫码登录后再取回剩余版本"
+				continue
+			}
+		}
 		result, err := a.downloadFn(r.Context(), opt.URL, outPath, a.tokenPath, nil)
+		if err != nil && !opt.Public && smartedu.DownloadAuthRejected(err) {
+			check := a.verifySession(r.Context())
+			if check.reauth {
+				reauthRequired = true
+				authError = "官方登录已过期或已失效，请重新扫码登录后再取回剩余版本"
+				_ = os.Remove(outPath)
+				continue
+			}
+			if check.checkFailed {
+				out.Error = "暂时无法验证官方登录状态，请稍后重试"
+				_ = os.Remove(outPath)
+				outcomes = append(outcomes, out)
+				continue
+			}
+			if check.loggedIn {
+				creds, _, sessionErr := a.sessionCredentials(r.Context())
+				if sessionErr != nil || creds == nil {
+					_ = os.Remove(outPath)
+					if errors.Is(sessionErr, smartedu.ErrLoginRequired) {
+						reauthRequired = true
+						authError = "官方登录已过期或已失效，请重新扫码登录后再取回剩余版本"
+					} else {
+						out.Error = "暂时无法验证官方登录状态，请稍后重试"
+						outcomes = append(outcomes, out)
+					}
+					continue
+				}
+				// The session is valid (possibly after refresh): retry this one
+				// item once with the updated credential.
+				result, err = a.downloadFn(r.Context(), opt.URL, outPath, a.tokenPath, nil)
+			} else {
+				_ = os.Remove(outPath)
+				reauthRequired = true
+				authError = "已退出登录，请重新扫码登录后再取回剩余版本"
+				continue
+			}
+		}
 		if err != nil {
 			out.Error = err.Error()
 			// A failed request must not leave a truncated file looking usable.
@@ -603,7 +680,12 @@ func (a *App) handleDownload(w http.ResponseWriter, r *http.Request) {
 		out.Authenticated = result.Authenticated
 		outcomes = append(outcomes, out)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"out_dir": a.outDir, "results": outcomes})
+	payload := map[string]any{"out_dir": a.outDir, "results": outcomes}
+	if reauthRequired {
+		payload["reauth_required"] = true
+		payload["auth_error"] = authError
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (a *App) handleStatic(w http.ResponseWriter, r *http.Request) {
