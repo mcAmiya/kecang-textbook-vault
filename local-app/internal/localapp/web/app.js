@@ -1,7 +1,10 @@
 (() => {
   "use strict";
 
-  const THEME_KEY = "kecang.theme";
+  // v2 起只认新的外观偏好键。旧版本没有主题设置，开发过程留下的旧键
+  // 不应覆盖系统外观，因此首次升级后先清理一次旧键并跟随系统。
+  const THEME_KEY = "kecang.theme.v2";
+  const LEGACY_THEME_KEY = "kecang.theme";
   const THEME_CHOICES = ["system", "light", "dark"];
   const THEME_BG = { light: "#f4f3ee", dark: "#0d1412" };
   const byId = (id) => document.getElementById(id);
@@ -16,6 +19,7 @@
 
   function readThemePreference() {
     try {
+      window.localStorage.removeItem(LEGACY_THEME_KEY);
       const stored = window.localStorage.getItem(THEME_KEY);
       if (THEME_CHOICES.includes(stored)) return stored;
     } catch (_) {
@@ -67,6 +71,11 @@
   }
 
   applyTheme();
+  // 页面从往返缓存恢复或重新变为可见时再次对齐系统外观，避免只初始化一次。
+  window.addEventListener("pageshow", applyTheme);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && themePreference === "system") applyTheme();
+  });
 
   let catalog = { books: [], taxonomy: {} };
   let books = [];
@@ -390,6 +399,8 @@
     panel.hidden = !next;
     toggle.setAttribute("aria-expanded", next ? "true" : "false");
     toggle.classList.toggle("is-open", next);
+    const label = toggle.querySelector(".batch-review-label");
+    if (label) label.textContent = next ? "收起已选" : "查看已选";
   }
 
   function removeSelection(bookId, version, index) {
@@ -434,12 +445,10 @@
       note = "全部为公开版本，可直接从官方地址取回。";
     }
     byId("batch-note").textContent = batchFeedback || note;
-    for (const id of ["batch-download", "selection-panel-download"]) {
-      const button = byId(id);
-      if (!button) continue;
-      button.disabled = downloadBusy || count === 0;
-      button.textContent = downloadBusy ? "正在取回…" : `取回所选（${count}）`;
-    }
+    const button = byId("batch-download");
+    if (!button) return;
+    button.disabled = downloadBusy || count === 0;
+    button.textContent = downloadBusy ? "正在取回…" : `取回所选（${count}）`;
   }
 
   /* ---------- catalog rendering ---------- */
@@ -723,14 +732,16 @@
     byId("account-user").hidden = !logged;
     byId("account-guest").hidden = logged;
     if (logged) {
-      guestIcon.hidden = true;
+      guestIcon.toggleAttribute("hidden", true);
+      guestIcon.style.display = "none";
       setAvatarImage(headerAvatar, headerFallback, user.avatar_url, false);
       setAvatarImage(byId("profile-avatar"), byId("profile-avatar-fallback"), user.avatar_url, false);
       const logoutButton = byId("logout-button");
       logoutButton.disabled = logoutBusy;
       logoutButton.textContent = logoutBusy ? "正在退出…" : "退出登录";
     } else {
-      guestIcon.hidden = false;
+      guestIcon.toggleAttribute("hidden", false);
+      guestIcon.style.display = "";
       headerAvatar.hidden = true;
       headerAvatar.removeAttribute("src");
       headerFallback.hidden = true;
@@ -1054,13 +1065,7 @@
     byId("clear-selection").addEventListener("click", clearSelection);
     byId("batch-clear").addEventListener("click", clearSelection);
     byId("batch-download").addEventListener("click", downloadSelected);
-    byId("selection-panel-clear").addEventListener("click", clearSelection);
-    byId("selection-panel-download").addEventListener("click", downloadSelected);
     byId("batch-review").addEventListener("click", () => setSelectionPanelOpen(!sessionPanelOpen));
-    byId("selection-panel-close").addEventListener("click", () => {
-      setSelectionPanelOpen(false);
-      byId("batch-review").focus();
-    });
     byId("selection-list").addEventListener("click", (event) => {
       const button = event.target.closest("[data-remove-selection]");
       if (!button) return;
