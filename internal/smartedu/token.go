@@ -1,6 +1,8 @@
 package smartedu
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,10 +19,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zalando/go-keyring"
 )
 
-// Credentials is the decrypted UC login token. It is stored only at the
-// user's token path with mode 0600; neither state nor site data contains it.
+// Credentials is the decrypted UC login token. Only an AES-256-GCM envelope is
+// stored at the hidden path beside the executable. The encryption key lives in
+// the operating-system keychain; there is deliberately no plaintext fallback.
 type Credentials struct {
 	Token   map[string]any `json:"token"`
 	DiffMS  int64          `json:"diff_ms"`
@@ -52,17 +57,78 @@ func (c *Credentials) validate() error {
 	return nil
 }
 
-// DefaultTokenPath puts credentials in the user's config directory, never in
-// the repository. macOS: ~/Library/Application Support/textbook-sync/token.json.
-func DefaultTokenPath() (string, error) {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return "", fmt.Errorf("无法确定用户配置目录: %w", err)
-	}
-	return filepath.Join(dir, "textbook-sync", "token.json"), nil
+const (
+	tokenKeyringService = "kecang-textbook-vault"
+	tokenKeyringAccount = "credentials-key-v1"
+	tokenFileVersion    = 1
+	tokenFileAlgorithm  = "AES-256-GCM"
+)
+
+// keyStore is the small part of the operating-system keychain we need. Tests
+// replace it with an in-memory store; production uses the real OS keychain.
+type keyStore interface {
+	Get(service, user string) (string, error)
+	Set(service, user, secret string) error
 }
 
-// SaveCredentials writes the token atomically with owner-only permissions.
+type systemKeyStore struct{}
+
+func (systemKeyStore) Get(service, user string) (string, error) {
+	return keyring.Get(service, user)
+}
+
+func (systemKeyStore) Set(service, user, secret string) error {
+	return keyring.Set(service, user, secret)
+}
+
+var credentialKeyStore keyStore = systemKeyStore{}
+
+// DefaultTokenPath places credentials beside the executable as .token.json.
+// The leading dot hides it on Unix-like systems; the content is encrypted.
+func DefaultTokenPath() (string, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("无法确定程序所在目录: %w", err)
+	}
+	return filepath.Join(filepath.Dir(executable), ".token.json"), nil
+}
+
+type encryptedTokenFile struct {
+	Version    int    `json:"version"`
+	Algorithm  string `json:"algorithm"`
+	Nonce      string `json:"nonce"`
+	Ciphertext string `json:"ciphertext"`
+}
+
+func decodeTokenKey(encoded string) ([]byte, error) {
+	key, err := base64.RawStdEncoding.DecodeString(encoded)
+	if err != nil || len(key) != 32 {
+		return nil, fmt.Errorf("本机凭据密钥格式无效")
+	}
+	return key, nil
+}
+
+func tokenKey(create bool) ([]byte, error) {
+	encoded, err := credentialKeyStore.Get(tokenKeyringService, tokenKeyringAccount)
+	if err == nil {
+		return decodeTokenKey(encoded)
+	}
+	if !create {
+		return nil, fmt.Errorf("本机系统钥匙串中没有课藏的凭据密钥: %w", err)
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("生成本机凭据密钥失败: %w", err)
+	}
+	encoded = base64.RawStdEncoding.EncodeToString(key)
+	if err := credentialKeyStore.Set(tokenKeyringService, tokenKeyringAccount, encoded); err != nil {
+		return nil, fmt.Errorf("无法把凭据密钥写入系统钥匙串: %w", err)
+	}
+	return key, nil
+}
+
+// SaveCredentials encrypts the login token before atomically writing it with
+// owner-only permissions. The key is kept by the OS keychain.
 func SaveCredentials(path string, creds *Credentials) error {
 	if err := creds.validate(); err != nil {
 		return err
@@ -74,9 +140,34 @@ func SaveCredentials(path string, creds *Credentials) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("创建登录凭据目录失败: %w", err)
 	}
-	data, err := json.MarshalIndent(creds, "", "  ")
+	plaintext, err := json.Marshal(creds)
 	if err != nil {
 		return fmt.Errorf("编码登录凭据失败: %w", err)
+	}
+	key, err := tokenKey(true)
+	if err != nil {
+		return err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return fmt.Errorf("初始化凭据加密失败: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return fmt.Errorf("初始化凭据加密失败: %w", err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return fmt.Errorf("生成凭据加密随机数失败: %w", err)
+	}
+	sealed := gcm.Seal(nil, nonce, plaintext, []byte(tokenFileAlgorithm))
+	data, err := json.MarshalIndent(encryptedTokenFile{
+		Version: tokenFileVersion, Algorithm: tokenFileAlgorithm,
+		Nonce:      base64.RawStdEncoding.EncodeToString(nonce),
+		Ciphertext: base64.RawStdEncoding.EncodeToString(sealed),
+	}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("编码加密凭据失败: %w", err)
 	}
 	data = append(data, '\n')
 	tmp, err := os.CreateTemp(dir, ".token-*.tmp")
@@ -112,7 +203,7 @@ func SaveCredentials(path string, creds *Credentials) error {
 	return nil
 }
 
-// LoadCredentials reads and validates a token created by login.
+// LoadCredentials decrypts and validates the token created by the QR login.
 func LoadCredentials(path string) (*Credentials, error) {
 	if path == "" {
 		return nil, fmt.Errorf("登录凭据路径为空")
@@ -128,8 +219,39 @@ func LoadCredentials(path string) (*Credentials, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取登录凭据失败: %w", err)
 	}
+	var envelope encryptedTokenFile
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return nil, fmt.Errorf("登录凭据文件格式无效")
+	}
+	if envelope.Version != tokenFileVersion || envelope.Algorithm != tokenFileAlgorithm {
+		return nil, fmt.Errorf("不支持的登录凭据格式，请重新扫码登录")
+	}
+	key, err := tokenKey(false)
+	if err != nil {
+		return nil, err
+	}
+	nonce, err := base64.RawStdEncoding.DecodeString(envelope.Nonce)
+	if err != nil || len(nonce) == 0 {
+		return nil, fmt.Errorf("登录凭据加密参数无效")
+	}
+	sealed, err := base64.RawStdEncoding.DecodeString(envelope.Ciphertext)
+	if err != nil {
+		return nil, fmt.Errorf("登录凭据密文无效")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("初始化凭据解密失败: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil || len(nonce) != gcm.NonceSize() {
+		return nil, fmt.Errorf("登录凭据加密参数无效")
+	}
+	plaintext, err := gcm.Open(nil, nonce, sealed, []byte(tokenFileAlgorithm))
+	if err != nil {
+		return nil, fmt.Errorf("登录凭据无法解密，请重新扫码登录")
+	}
 	var creds Credentials
-	if err := json.Unmarshal(data, &creds); err != nil {
+	if err := json.Unmarshal(plaintext, &creds); err != nil {
 		return nil, fmt.Errorf("登录凭据文件格式无效")
 	}
 	if err := creds.validate(); err != nil {

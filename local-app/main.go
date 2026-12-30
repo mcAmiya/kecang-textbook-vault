@@ -5,7 +5,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	_ "embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,9 +20,16 @@ import (
 	"time"
 
 	"textbook-sync/internal/smartedu"
-	"textbook-sync/internal/textbook"
 	"textbook-sync/local-app/internal/localapp"
 )
+
+// defaultCatalogURL is injected by the release workflow with the GitHub Pages
+// address of the companion 课迹 repository. A snapshot is embedded as an
+// offline fallback so the app still opens without network access.
+var defaultCatalogURL string
+
+//go:embed catalog.snapshot.json
+var bundledCatalog []byte
 
 func main() {
 	if err := run(); err != nil {
@@ -40,9 +47,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	statePath := flag.String("state", filepath.Join("state", "catalog.json"), "本地元数据目录快照")
+	catalogSource := flag.String("catalog", "", "课迹公开目录 catalog.json 的 URL 或路径（省略时使用发布地址或内置快照）")
 	tokenPath := flag.String("token", defaultToken, "本机扫码凭据路径（不会通过网页返回）")
-	outDir := flag.String("out", filepath.Join(home, "Downloads", "textbook-sync"), "PDF 下载目录")
+	outDir := flag.String("out", filepath.Join(home, "Downloads", "kecang"), "PDF 下载目录")
 	addr := flag.String("addr", "127.0.0.1:8765", "仅限回环地址的监听地址")
 	noOpen := flag.Bool("no-open", false, "只启动服务，不自动打开浏览器")
 	flag.Parse()
@@ -58,18 +65,41 @@ func run() error {
 		}
 	}
 
-	raw, err := os.ReadFile(*statePath)
-	if err != nil {
-		return fmt.Errorf("读取目录快照失败：%w", err)
+	source := *catalogSource
+	explicit := source != ""
+	if source == "" {
+		source = os.Getenv("KECANG_CATALOG_URL")
+		explicit = source != ""
 	}
-	var state textbook.State
-	if err := json.Unmarshal(raw, &state); err != nil {
-		return fmt.Errorf("解析目录快照失败：%w", err)
+	if source == "" {
+		source = defaultCatalogURL
 	}
-	if state.SchemaVersion != 3 {
-		return fmt.Errorf("需要 schema_version 3 的目录快照，当前为 %d；请先运行 go run ./cmd/textbook-sync sync", state.SchemaVersion)
+	var catalog *localapp.Site
+	catalogLabel := "内置课迹快照"
+	if source != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		loaded, loadErr := localapp.LoadCatalog(ctx, source, nil)
+		cancel()
+		if loadErr == nil {
+			catalog = loaded
+			catalogLabel = source
+		} else if explicit {
+			return fmt.Errorf("加载课迹目录失败：%w", loadErr)
+		} else {
+			fmt.Fprintf(os.Stderr, "无法更新在线课迹目录（%v），改用内置快照。\n", loadErr)
+		}
 	}
-	app, err := localapp.New(localapp.Options{State: state, TokenPath: *tokenPath, OutDir: *outDir})
+	if catalog == nil {
+		var parseErr error
+		catalog, parseErr = localapp.ParseCatalog(bundledCatalog)
+		if parseErr != nil {
+			return fmt.Errorf("内置课迹快照损坏：%w", parseErr)
+		}
+		if source == "" {
+			catalogLabel = "内置课迹快照"
+		}
+	}
+	app, err := localapp.New(localapp.Options{Catalog: catalog, TokenPath: *tokenPath, OutDir: *outDir})
 	if err != nil {
 		return err
 	}
@@ -90,9 +120,9 @@ func run() error {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	fmt.Printf("课藏 · 官方教材本地取回\n")
+	fmt.Printf("课藏 · 从课迹目录按需取回官方教材\n")
 	fmt.Printf("打开：%s\n", pageURL)
-	fmt.Printf("目录：%s（%d 本在架教材）\n", *statePath, len(state.Books))
+	fmt.Printf("目录：%s（快照 %s，%d 本教材）\n", catalogLabel, catalog.GeneratedAt, len(catalog.Books))
 	fmt.Printf("下载：%s\n", app.OutputDir())
 	fmt.Printf("凭据：%s（只保存在本机；网页不会返回其内容）\n", app.TokenPath())
 	fmt.Println("按 Ctrl+C 退出。登录与下载只从本机页面发起。")

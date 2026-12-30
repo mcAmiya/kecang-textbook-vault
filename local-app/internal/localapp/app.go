@@ -28,7 +28,6 @@ import (
 	"rsc.io/qr"
 
 	"textbook-sync/internal/smartedu"
-	"textbook-sync/internal/textbook"
 )
 
 const (
@@ -43,7 +42,7 @@ var webFiles embed.FS
 // Options configures a local App. No option is read from the repository state
 // except the already fetched metadata.
 type Options struct {
-	State     textbook.State
+	Catalog   *Site
 	TokenPath string
 	OutDir    string
 }
@@ -86,9 +85,9 @@ type CatalogBook struct {
 }
 
 type catalogResponse struct {
-	GeneratedAt string             `json:"generated_at"`
-	Taxonomy    *textbook.Taxonomy `json:"taxonomy,omitempty"`
-	Books       []CatalogBook      `json:"books"`
+	GeneratedAt string        `json:"generated_at"`
+	Taxonomy    *Taxonomy     `json:"taxonomy,omitempty"`
+	Books       []CatalogBook `json:"books"`
 }
 
 type loginSession struct {
@@ -163,6 +162,9 @@ type App struct {
 // New builds a local-only application. Callers should bind the returned
 // handler to a loopback address; Handler itself validates POST origins too.
 func New(opts Options) (*App, error) {
+	if opts.Catalog == nil {
+		return nil, fmt.Errorf("缺少课迹公开目录")
+	}
 	if opts.TokenPath == "" {
 		p, err := smartedu.DefaultTokenPath()
 		if err != nil {
@@ -175,7 +177,7 @@ func New(opts Options) (*App, error) {
 		if err != nil {
 			return nil, err
 		}
-		opts.OutDir = filepath.Join(home, "Downloads", "textbook-sync")
+		opts.OutDir = filepath.Join(home, "Downloads", "kecang")
 	}
 	outDir, err := filepath.Abs(opts.OutDir)
 	if err != nil {
@@ -185,8 +187,8 @@ func New(opts Options) (*App, error) {
 		tokenPath: opts.TokenPath,
 		outDir:    outDir,
 		qrTimeout: loginTimeout,
-		books:     make(map[string]CatalogBook, len(opts.State.Books)),
-		sources:   make(map[string]map[string]sourceOption, len(opts.State.Books)),
+		books:     make(map[string]CatalogBook, len(opts.Catalog.Books)),
+		sources:   make(map[string]map[string]sourceOption, len(opts.Catalog.Books)),
 		loadFn:    smartedu.LoadCredentials,
 		saveFn:    smartedu.SaveCredentials,
 		loginFn: func(ctx context.Context, lo smartedu.LoginOptions) (*smartedu.Credentials, error) {
@@ -200,9 +202,9 @@ func New(opts Options) (*App, error) {
 		downloadFn: smartedu.Download,
 		login:      loginSession{Status: "idle", Message: "尚未开始登录"},
 	}
-	a.catalog = catalogResponse{GeneratedAt: opts.State.Catalog.UpdatedAt, Taxonomy: opts.State.Catalog.Taxonomy}
-	a.catalog.Books = make([]CatalogBook, 0, len(opts.State.Books))
-	for _, book := range opts.State.Books {
+	a.catalog = catalogResponse{GeneratedAt: opts.Catalog.GeneratedAt, Taxonomy: opts.Catalog.Taxonomy}
+	a.catalog.Books = make([]CatalogBook, 0, len(opts.Catalog.Books))
+	for _, book := range opts.Catalog.Books {
 		view, sources := projectBook(book)
 		a.catalog.Books = append(a.catalog.Books, view)
 		a.books[book.ID] = view
@@ -213,7 +215,7 @@ func New(opts Options) (*App, error) {
 
 // projectBook deliberately drops the raw tag array and all internal fields
 // that the browser does not need.
-func projectBook(book textbook.Book) (CatalogBook, map[string]sourceOption) {
+func projectBook(book SourceBook) (CatalogBook, map[string]sourceOption) {
 	m := book.Metadata
 	title := m.Title
 	if strings.TrimSpace(title) == "" {
@@ -265,7 +267,7 @@ func projectBook(book textbook.Book) (CatalogBook, map[string]sourceOption) {
 	return view, sources
 }
 
-func sameIdentity(m textbook.Metadata, v textbook.Version) bool {
+func sameIdentity(m SourceMetadata, v SourceVersion) bool {
 	if v.SourceURL != m.OfficialPDFURL {
 		return false
 	}

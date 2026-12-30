@@ -3,6 +3,7 @@ package smartedu
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,10 @@ import (
 )
 
 const profileAppID = "e5649925-441d-4a53-b525-51a2f1c4e0a8"
+
+// ErrUnauthorized means the saved official login is missing, expired, or no
+// longer accepted by the account gateway.
+var ErrUnauthorized = errors.New("官方登录已失效")
 
 // Profile contains only the avatar that the user interface is allowed to
 // display. Other fields returned by UC, including names and nicknames, are

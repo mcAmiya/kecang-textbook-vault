@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const downloadUserAgent = "textbook-sync/3.0"
+const downloadUserAgent = "kecang-textbook-vault/1.0"
 
 var contentRangePattern = regexp.MustCompile(`^bytes (\d+)-(\d+)/(\d+)$`)
 
@@ -123,7 +123,7 @@ func downloadWithRewrite(ctx context.Context, rawURL, outputPath, tokenPath stri
 	}
 	creds, err := LoadCredentials(tokenPath)
 	if err != nil {
-		return DownloadResult{}, fmt.Errorf("该官方文件需要登录态，但读取登录凭据失败: %w；请先运行 textbook-sync login", err)
+		return DownloadResult{}, fmt.Errorf("该官方文件需要登录态，但读取登录凭据失败: %w；请先在课藏中扫码登录官方账号", err)
 	}
 
 	// Private CDN: first use the official MAC header with an open-ended Range.

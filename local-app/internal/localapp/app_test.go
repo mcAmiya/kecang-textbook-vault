@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"textbook-sync/internal/smartedu"
-	"textbook-sync/internal/textbook"
 )
 
 const (
@@ -27,43 +26,40 @@ const (
 	historyURL   = "https://example.test/assets_document/first.pkg/pdf.pdf"
 )
 
-func testState() textbook.State {
-	return textbook.State{
-		SchemaVersion: 3,
-		Catalog: textbook.CatalogState{
-			UpdatedAt: "2026-12-30T12:00:00Z",
-			Taxonomy: &textbook.Taxonomy{
-				Stages:        []string{"小学", "高中"},
-				StageSubjects: map[string][]string{"小学": {"数学"}, "高中": {"语文"}},
-				StageEditions: map[string][]string{"高中": {"统编版"}},
-			},
+func testState() *Site {
+	return &Site{
+		GeneratedAt: "2026-12-30T12:00:00Z",
+		Taxonomy: &Taxonomy{
+			Stages:        []string{"小学", "高中"},
+			StageSubjects: map[string][]string{"小学": {"数学"}, "高中": {"语文"}},
+			StageEditions: map[string][]string{"高中": {"统编版"}},
 		},
-		Books: []textbook.Book{
+		Books: []SourceBook{
 			{
 				ID: firstBookID, Active: true, FirstSeenAt: "2026-01-01T00:00:00Z", LastChangedAt: "2026-08-18T04:25:30Z",
-				Metadata: textbook.Metadata{
+				Metadata: SourceMetadata{
 					Title: "普通高中教科书·语文必修 上册", Stage: "高中", Grade: "高中年级", Subject: "语文",
 					Edition: "统编版", Volume: "必修 上册", Publisher: "人民教育出版社", ISBN: "9787107336676",
 					CoverURL: "https://example.test/cover.jpg", OfficialPDFURL: currentURL,
 					OriginalPDFName: "语文_当前.pdf", FileSize: 17675820, MD5: "f8e3ebf065311378561be9f6c552fd50-3", UpstreamUpdatedAt: "2026-08-18T12:25:30+08:00",
 				},
-				Versions: []textbook.Version{
+				Versions: []SourceVersion{
 					{SourceURL: historyURL, FileSize: 6402313, MD5: "dc1716471bbc8f2c930c84ea1ec9a4cf", UpstreamUpdatedAt: "2022-10-15T08:46:02Z", Origin: "backfill"},
 					{SourceURL: currentURL, FileSize: 17675820, MD5: "f8e3ebf065311378561be9f6c552fd50-3"},
 				},
 			},
 			{
 				ID: secondBookID, Active: false, FirstSeenAt: "2025-01-01T00:00:00Z",
-				Metadata: textbook.Metadata{Title: "已下架的示例教材", Stage: "小学", Subject: "数学", OfficialPDFURL: "https://example.test/assets/second.pkg/current.pdf", FileSize: 12345, MD5: "abc123"},
+				Metadata: SourceMetadata{Title: "已下架的示例教材", Stage: "小学", Subject: "数学", OfficialPDFURL: "https://example.test/assets/second.pkg/current.pdf", FileSize: 12345, MD5: "abc123"},
 			},
 		},
 	}
 }
 
-func newTestApp(t *testing.T, state textbook.State) *App {
+func newTestApp(t *testing.T, state *Site) *App {
 	t.Helper()
 	dir := t.TempDir()
-	app, err := New(Options{State: state, TokenPath: filepath.Join(dir, "token.json"), OutDir: filepath.Join(dir, "downloads")})
+	app, err := New(Options{Catalog: state, TokenPath: filepath.Join(dir, "token.json"), OutDir: filepath.Join(dir, "downloads")})
 	if err != nil {
 		t.Fatal(err)
 	}

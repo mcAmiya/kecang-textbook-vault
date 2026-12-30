@@ -327,7 +327,7 @@ func TestDownloadPublicAndAuthenticatedFallbacks(t *testing.T) {
 	t.Run("missing login is explained without leaking", func(t *testing.T) {
 		out := filepath.Join(t.TempDir(), "old.pdf")
 		_, err := downloadWithRewrite(context.Background(), server.URL+"/private.pdf", out, filepath.Join(t.TempDir(), "missing.json"), server.Client(), func(u *url.URL) error { return nil })
-		if err == nil || !strings.Contains(err.Error(), "textbook-sync login") {
+		if err == nil || !strings.Contains(err.Error(), "在课藏中扫码登录") {
 			t.Fatalf("missing token error = %v", err)
 		}
 	})
