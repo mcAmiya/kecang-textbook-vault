@@ -469,6 +469,12 @@ func TestEmbeddedReleaseSnapshotIsVerifiedAndAllowsOfflineFirstRun(t *testing.T)
 }
 
 func TestLoadCatalogCachedFirstRunNeedsTrustedSourceAndKeyring(t *testing.T) {
+	// Release builds embed a real snapshot through a Go overlay. This case
+	// exercises a source build without one, so isolate it from that overlay.
+	previousEmbedded := embeddedReleaseBundle
+	embeddedReleaseBundle = nil
+	defer func() { embeddedReleaseBundle = previousEmbedded }()
+
 	cachePath := filepath.Join(t.TempDir(), ".catalog.json")
 	dead := newCatalogBundleServer(t, nil, "", "")
 	deadURL := dead.URL()
