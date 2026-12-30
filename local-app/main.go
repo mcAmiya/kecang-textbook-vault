@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,12 +24,9 @@ import (
 )
 
 // defaultCatalogURL is injected by the release workflow with the GitHub Pages
-// address of the companion 课迹 repository. A snapshot is embedded as an
-// offline fallback so the app still opens without network access.
+// address of the companion 课迹 repository. The catalogue is always fetched
+// and verified at startup; no snapshot is compiled into this binary.
 var defaultCatalogURL string
-
-//go:embed catalog.snapshot.json
-var bundledCatalog []byte
 
 func main() {
 	if err := run(); err != nil {
@@ -47,7 +44,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	catalogSource := flag.String("catalog", "", "课迹公开目录 catalog.json 的 URL 或路径（省略时使用发布地址或内置快照）")
+	defaultCatalogCache, err := localapp.DefaultCatalogCachePath()
+	if err != nil {
+		return err
+	}
+	catalogSource := flag.String("catalog", "", "课迹公开目录 catalog.json 的 URL 或路径（省略时使用发布地址或上次缓存的来源）")
+	catalogCache := flag.String("cache", defaultCatalogCache, "课迹目录的加密缓存路径")
 	tokenPath := flag.String("token", defaultToken, "本机扫码凭据路径（不会通过网页返回）")
 	outDir := flag.String("out", filepath.Join(home, "Downloads", "kecang"), "PDF 下载目录")
 	addr := flag.String("addr", "127.0.0.1:8765", "仅限回环地址的监听地址")
@@ -66,39 +68,19 @@ func run() error {
 	}
 
 	source := *catalogSource
-	explicit := source != ""
 	if source == "" {
 		source = os.Getenv("KECANG_CATALOG_URL")
-		explicit = source != ""
 	}
 	if source == "" {
 		source = defaultCatalogURL
 	}
-	var catalog *localapp.Site
-	catalogLabel := "内置课迹快照"
-	if source != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		loaded, loadErr := localapp.LoadCatalog(ctx, source, nil)
-		cancel()
-		if loadErr == nil {
-			catalog = loaded
-			catalogLabel = source
-		} else if explicit {
-			return fmt.Errorf("加载课迹目录失败：%w", loadErr)
-		} else {
-			fmt.Fprintf(os.Stderr, "无法更新在线课迹目录（%v），改用内置快照。\n", loadErr)
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	loaded, loadErr := localapp.LoadCatalogCached(ctx, *catalogCache, source, nil)
+	cancel()
+	if loadErr != nil {
+		return fmt.Errorf("加载课迹目录失败：%w", loadErr)
 	}
-	if catalog == nil {
-		var parseErr error
-		catalog, parseErr = localapp.ParseCatalog(bundledCatalog)
-		if parseErr != nil {
-			return fmt.Errorf("内置课迹快照损坏：%w", parseErr)
-		}
-		if source == "" {
-			catalogLabel = "内置课迹快照"
-		}
-	}
+	catalog := loaded.Site
 	app, err := localapp.New(localapp.Options{Catalog: catalog, TokenPath: *tokenPath, OutDir: *outDir})
 	if err != nil {
 		return err
@@ -122,7 +104,18 @@ func run() error {
 	}
 	fmt.Printf("课藏 · 从课迹目录按需取回官方教材\n")
 	fmt.Printf("打开：%s\n", pageURL)
-	fmt.Printf("目录：%s（快照 %s，%d 本教材）\n", catalogLabel, catalog.GeneratedAt, len(catalog.Books))
+	catalogStatus := "已从课迹更新并加密保存"
+	if !strings.HasPrefix(loaded.URL, "http://") && !strings.HasPrefix(loaded.URL, "https://") {
+		catalogStatus = "本地文件（不检查在线更新、不写入缓存）"
+	} else if loaded.Offline {
+		catalogStatus = "网络不可用，使用通过完整性校验的本地加密缓存"
+	} else if loaded.NotModified {
+		catalogStatus = "已检查更新，课迹目录未变化"
+	} else if !loaded.Updated {
+		catalogStatus = "已检查更新，目录内容未变化"
+	}
+	fmt.Printf("目录：%s（%s；快照 %s，%d 本教材）\n", loaded.URL, catalogStatus, catalog.GeneratedAt, len(catalog.Books))
+	fmt.Printf("目录缓存：%s（仅本机可读；每次启动都会向课迹检查更新）\n", *catalogCache)
 	fmt.Printf("下载：%s\n", app.OutputDir())
 	fmt.Printf("凭据：%s（只保存在本机；网页不会返回其内容）\n", app.TokenPath())
 	fmt.Println("按 Ctrl+C 退出。登录与下载只从本机页面发起。")
