@@ -69,7 +69,12 @@ func run() error {
 	}
 	updateURL := flag.String("update-url", updateDefault, "GitHub Releases API 地址；设为 off 可关闭更新检查")
 	updateRepository := flag.String("update-repository", defaultUpdateRepository, "发布页与下载链接所属的 GitHub 仓库（owner/repo）")
+	showVersion := flag.Bool("version", false, "只输出版本号后退出（用于更新前自检）")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return nil
+	}
 
 	host, _, err := net.SplitHostPort(*addr)
 	if err != nil {
@@ -100,16 +105,31 @@ func run() error {
 	if updateDisabled {
 		*updateURL = ""
 	}
+	selfPath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("无法确定当前课藏程序的位置：%w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(selfPath); err == nil {
+		selfPath = resolved
+	}
+	updateReady := make(chan string, 1)
+	go cleanupOldUpdateBackups(selfPath)
 	app, err := localapp.New(localapp.Options{
 		Catalog: catalog, TokenPath: *tokenPath, OutDir: *outDir,
 		Version: version, UpdateURL: *updateURL, UpdateRepository: *updateRepository,
 		DisableUpdateCheck: updateDisabled,
+		UpdateReady: func(target string) {
+			select {
+			case updateReady <- target:
+			default:
+			}
+		},
 	})
 	if err != nil {
 		return err
 	}
 
-	listener, err := net.Listen("tcp", *addr)
+	listener, err := listenForServer(*addr, os.Getenv("KECANG_UPDATE_RESTART") == "1")
 	if err != nil {
 		return fmt.Errorf("无法监听 %s：%w", *addr, err)
 	}
@@ -126,7 +146,7 @@ func run() error {
 		IdleTimeout:       60 * time.Second,
 	}
 	fmt.Printf("课藏 · 只看签名目录，按需取回官方教材\n")
-	fmt.Printf("版本：%s（更新提醒只提示 GitHub 正式 Release，不会自动替换程序）\n", version)
+	fmt.Printf("版本：%s（确认更新后会下载、校验、替换并自动重启）\n", version)
 	fmt.Printf("打开：%s\n", pageURL)
 	fmt.Printf("目录：%s（%s；快照 %s，%d 本教材）\n", loaded.URL, catalogStatusText(loaded), catalog.GeneratedAt, len(catalog.Books))
 	if loaded.Notice != "" {
@@ -141,12 +161,19 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case target := <-updateReady:
+			// The response has already told the browser that a restart is in
+			// progress. Stop accepting work, then hand the same address, token
+			// path and download directory to the new executable.
+			updateReady <- target
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdownCtx)
 	}()
-	if !*noOpen {
+	if !*noOpen && os.Getenv("KECANG_SUPPRESS_BROWSER") != "1" {
 		go func() {
 			time.Sleep(350 * time.Millisecond)
 			if err := openBrowser(pageURL); err != nil {
@@ -157,7 +184,48 @@ func run() error {
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	select {
+	case target := <-updateReady:
+		if err := launchRestartedApp(selfPath); err != nil {
+			return fmt.Errorf("更新 %s 已写入磁盘，但自动重启失败，请手动重新打开课藏：%w", target, err)
+		}
+		fmt.Printf("已更新到 %s，正在自动重启…\n", target)
+	default:
+	}
 	return nil
+}
+
+// listenForServer normally binds exactly once. A process started by the
+// in-app updater waits briefly for the previous process to release the port.
+func listenForServer(address string, afterUpdate bool) (net.Listener, error) {
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		listener, err := net.Listen("tcp", address)
+		if err == nil || !afterUpdate || time.Now().After(deadline) {
+			return listener, err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func launchRestartedApp(executable string) error {
+	cmd := exec.Command(executable, os.Args[1:]...)
+	cmd.Env = append(os.Environ(), "KECANG_UPDATE_RESTART=1", "KECANG_SUPPRESS_BROWSER=1")
+	detachProcess(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+func cleanupOldUpdateBackups(executable string) {
+	backups, err := filepath.Glob(executable + ".old-*")
+	if err != nil {
+		return
+	}
+	for _, backup := range backups {
+		_ = os.Remove(backup)
+	}
 }
 
 func catalogStatusText(loaded *localapp.CatalogLoadResult) string {

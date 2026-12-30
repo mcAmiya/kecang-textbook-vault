@@ -53,7 +53,7 @@
         <strong id="update-banner-title">课藏有新版本可用</strong>
         <span id="update-banner-text"></span>
       </div>
-      <button class="update-banner-button" id="update-banner-button" type="button">查看更新 <span aria-hidden="true">→</span></button>
+      <button class="update-banner-button" id="update-banner-button" type="button"><span id="update-banner-button-label">查看更新</span> <span aria-hidden="true">→</span></button>
     </div>
     <section class="directory-head local-intro" aria-labelledby="page-title">
       <div class="directory-copy">
@@ -252,10 +252,19 @@
         <div class="update-notes" id="update-notes"></div>
         <p class="update-meta" id="update-meta" hidden></p>
         <p class="update-integrity" id="update-integrity" hidden></p>
+        <div class="update-progress" id="update-progress" role="status" aria-live="polite" hidden>
+          <div class="update-progress-head">
+            <strong id="update-progress-title">正在更新</strong>
+            <span id="update-progress-percent"></span>
+          </div>
+          <div class="update-progress-track" id="update-progress-track" role="progressbar" aria-label="更新进度" aria-valuemin="0" aria-valuemax="100" hidden><span id="update-progress-fill"></span></div>
+          <p class="update-progress-message" id="update-progress-message"></p>
+        </div>
       </div>
       <p class="update-guidance" id="update-guidance" hidden></p>
       <div class="account-actions update-actions">
-        <a class="button button-primary" id="update-download" target="_blank" rel="noopener noreferrer" hidden>下载本机版本</a>
+        <button class="button button-primary" id="update-install" type="button" hidden>下载并安装更新</button>
+        <a class="button button-outline" id="update-download" target="_blank" rel="noopener noreferrer" hidden>手动下载压缩包</a>
         <a class="button button-outline" id="update-release" target="_blank" rel="noopener noreferrer" hidden>打开发布页</a>
         <a class="button button-outline" id="update-checksum" target="_blank" rel="noopener noreferrer" hidden>校验文件</a>
         <button class="button button-outline" id="update-retry" type="button" hidden>重新检查</button>

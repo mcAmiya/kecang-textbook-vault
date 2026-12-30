@@ -94,6 +94,8 @@
   let auth = { logged_in: false, login: { status: "idle", message: "" } };
   let update = { current_version: "", status: "unchecked", message: "" };
   let updateBusy = false;
+  let updateInstallStarting = false;
+  let updateInstallPolling = false;
   let authEpoch = 0;
   let pollTimer = 0;
   let reauthPrompted = false;
@@ -872,39 +874,108 @@
     if (!wrote) root.textContent = "这个版本没有附带额外更新说明，可打开发布页查看。";
   }
 
+  function updateInstallIsActive(state = update.install_state) {
+    return ["downloading", "verifying", "installing", "restarting"].includes(state || "");
+  }
+
+  function updateAssetDigest() {
+    return /^[a-f0-9]{64}$/i.test(update.asset_sha256 || "") ? update.asset_sha256 : "";
+  }
+
+  function updateCanInstall() {
+    return !updateBusy && update.status === "available" && Boolean(update.available) &&
+      update.can_install === true && Boolean(safeHttpUrl(update.download_url)) && Boolean(updateAssetDigest());
+  }
+
+  function updateInstallErrorMessage() {
+    let message = (update.install_message || "安装没有完成").trim();
+    if (!/[。！？.!?]$/.test(message)) message += "。";
+    return message;
+  }
+
   function renderUpdate() {
     const current = update.current_version || "dev";
     const latest = update.latest_version || "";
     const available = !updateBusy && update.status === "available" && Boolean(update.available);
+    const installState = update.install_state || "";
+    const activeInstall = updateInstallIsActive(installState);
+    const installFailed = installState === "error";
+    const installing = activeInstall || updateInstallStarting;
+    const canInstall = available && updateCanInstall();
+    const digest = updateAssetDigest();
+
     byId("footer-version").textContent = `课藏 ${current === "dev" ? "开发版" : "v" + current.replace(/^v/i, "")}`;
     const checkButton = byId("update-check-button");
-    checkButton.disabled = updateBusy;
-    checkButton.textContent = updateBusy ? "正在检查更新…" : update.status === "error" ? "检查更新（上次失败）" : "检查更新";
-    checkButton.setAttribute("aria-busy", updateBusy ? "true" : "false");
+    checkButton.disabled = updateBusy || installing;
+    checkButton.textContent = updateBusy ? "正在检查更新…" : installing ? "正在更新课藏…" : update.status === "error" ? "检查更新（上次失败）" : "检查更新";
+    checkButton.setAttribute("aria-busy", updateBusy || installing ? "true" : "false");
 
     const banner = byId("update-banner");
     banner.hidden = !available;
     if (available) {
-      byId("update-banner-title").textContent = `发现新版本 ${latest}`;
-      byId("update-banner-text").textContent = `当前 ${current}${update.stale ? "；本次刷新失败，沿用上次检查结果" : ""}。可查看更新说明并下载本机版本。`;
+      let title = `发现新版本 ${latest}`;
+      let text = `当前 ${current}${update.stale ? "；本次刷新失败，沿用上次检查结果" : ""}。${canInstall ? "可查看更新说明，一键下载、校验、替换并自动重启。" : "可查看更新说明并手动下载本机版本。"}`;
+      let action = "查看更新";
+      if (updateInstallStarting) {
+        title = `正在准备更新到 ${latest}`;
+        text = `当前 ${current}。正在启动安装程序，请保持课藏运行。`;
+        action = "查看进度";
+      } else if (activeInstall) {
+        title = installState === "restarting" ? `正在重启到 ${latest}` : `正在更新到 ${latest}`;
+        text = `当前 ${current}。${update.install_message || "课藏会自动完成下载、校验和替换，请保持程序运行。"}`;
+        action = "查看进度";
+      } else if (installFailed) {
+        title = `更新未完成，当前仍为 ${current}`;
+        text = update.install_message || "安装没有完成，旧版本仍可使用。可重试或手动下载。";
+        action = "查看详情";
+      }
+      byId("update-banner-title").textContent = title;
+      byId("update-banner-text").textContent = text;
+      byId("update-banner-button-label").textContent = action;
     }
 
     const dialog = byId("update-dialog");
     if (!dialog) return;
-    byId("update-title").textContent = available ? "发现新版本" : "版本更新";
+    let dialogTitle = "版本更新";
     let summary = "尚未检查更新。";
-    if (updateBusy) summary = "正在向 GitHub 查询最新正式版…不会上传课藏凭据、登录状态、下载记录或教材数据。";
-    else if (update.status === "available") summary = `课藏 ${current} 可以升级到 ${latest}。这里只提供更新提示与下载入口，不会自动替换或执行任何文件。${update.stale ? "本次刷新失败，以下沿用上次成功检查的结果。" : ""}`;
-    else if (update.status === "current") summary = `已是最新版本（${latest || current}）。更新检查不会上传课藏凭据、登录状态或本地教材数据。`;
-    else if (update.status === "development") summary = update.message || "当前是开发版或版本号无法识别，无法自动判断更新；可查看最新正式版。";
-    else if (update.status === "disabled") summary = update.message || "此构建关闭了更新检查。";
-    else if (update.status === "error") summary = `${update.message || "暂时无法检查更新。"}这不影响教材目录、扫码登录与下载。`;
+    if (updateBusy) {
+      summary = "正在向 GitHub 查询最新正式版…不会上传课藏凭据、登录状态、下载记录或教材数据。";
+    } else if (available) {
+      if (updateInstallStarting) {
+        dialogTitle = "正在准备更新";
+        summary = `课藏 ${current} 正在准备安装 ${latest}。请保持程序运行；下载、校验、替换与重启都由课藏完成。`;
+      } else if (activeInstall) {
+        dialogTitle = installState === "restarting" ? "正在重启课藏" : "正在更新课藏";
+        summary = installState === "restarting"
+          ? `新版本 ${latest} 已写入磁盘，课藏正在重启。本页会在新版本就绪后自动恢复，登录态、目录缓存、设置和已下载的教材都会保留。`
+          : `课藏 ${current} 正在升级到 ${latest}。课藏会自动下载并核对安装包、替换程序并重启，请保持运行；校验不通过不会替换当前程序。`;
+      } else if (installFailed) {
+        dialogTitle = "更新未完成";
+        summary = `课藏 ${current} 升级到 ${latest} 没有完成。${updateInstallErrorMessage()}可重试安装或手动下载。`;
+      } else if (canInstall) {
+        dialogTitle = "发现新版本";
+        summary = `课藏 ${current} 可以升级到 ${latest}。下载、SHA-256 校验、安全解压、替换与自动重启均由课藏完成，不会上传登录凭据、目录缓存或教材。${update.stale ? "本次刷新失败，以下沿用上次成功检查的结果。" : ""}`;
+      } else {
+        dialogTitle = "发现新版本";
+        summary = `课藏 ${current} 可以升级到 ${latest}，但这个发布没有为当前平台提供可由课藏自动校验的安装包，需要手动下载。${update.stale ? "本次刷新失败，以下沿用上次成功检查的结果。" : ""}`;
+      }
+    } else if (update.status === "current") {
+      summary = `已是最新版本（${latest || current}）。更新检查不会上传课藏凭据、登录状态或本地教材数据。`;
+    } else if (update.status === "development") {
+      summary = update.message || "当前是开发版或版本号无法识别，无法自动判断更新；可查看最新正式版。";
+    } else if (update.status === "disabled") {
+      summary = update.message || "此构建关闭了更新检查。";
+    } else if (update.status === "error") {
+      summary = `${update.message || "暂时无法检查更新。"}这不影响教材目录、扫码登录与下载。`;
+    }
+    byId("update-title").textContent = dialogTitle;
     byId("update-summary").textContent = summary;
     byId("update-available").hidden = !available;
 
     const download = byId("update-download");
     const release = byId("update-release");
     const checksum = byId("update-checksum");
+    const install = byId("update-install");
     const retry = byId("update-retry");
     if (available) {
       byId("update-current").textContent = `当前 ${current}`;
@@ -920,7 +991,21 @@
       byId("update-meta").textContent = "";
       byId("update-meta").hidden = true;
     }
-    if (available) setUpdateLink(download, update.download_url, "下载本机版本");
+
+    install.hidden = !canInstall;
+    if (canInstall) {
+      install.disabled = installing;
+      install.textContent = updateInstallStarting ? "正在准备安装…"
+        : installState === "restarting" ? "正在重启…"
+          : activeInstall ? "正在更新…"
+            : installFailed ? "重试安装" : "下载并安装更新";
+      install.setAttribute("aria-busy", installing ? "true" : "false");
+    } else {
+      install.disabled = false;
+      install.removeAttribute("aria-busy");
+    }
+    const showManual = available && Boolean(update.download_url) && (!canInstall || installFailed);
+    if (showManual) setUpdateLink(download, update.download_url, "手动下载压缩包");
     else { download.hidden = true; download.removeAttribute("href"); }
     if (!updateBusy && ["available", "current", "development"].includes(update.status)) setUpdateLink(release, update.release_url, "打开发布页");
     else { release.hidden = true; release.removeAttribute("href"); }
@@ -930,7 +1015,6 @@
     const integrity = byId("update-integrity");
     integrity.textContent = "";
     if (available) {
-      const digest = /^[a-f0-9]{64}$/i.test(update.asset_sha256 || "") ? update.asset_sha256 : "";
       if (digest || update.checksum_url) {
         integrity.append("发布资产 SHA-256：");
         if (digest) {
@@ -938,7 +1022,9 @@
           code.textContent = digest;
           integrity.append(code);
         }
-        integrity.append(digest && update.checksum_url ? "；另附 SHA256SUMS.txt 供核对。" : digest ? "。下载后请用系统工具核对压缩包。" : "此版本在发布页提供 SHA256SUMS.txt，下载后可核对压缩包。");
+        if (digest && update.checksum_url) integrity.append(canInstall ? "；由课藏安装时自动比对，发布页另附 SHA256SUMS.txt。" : "；发布页另附 SHA256SUMS.txt 可供核对。");
+        else if (digest) integrity.append(canInstall ? "；安装时自动比对，校验不通过不会替换当前程序。" : "。下载后请用系统工具核对压缩包。");
+        else integrity.append("此版本在发布页提供 SHA256SUMS.txt，下载后可核对压缩包。");
         integrity.hidden = false;
       } else {
         integrity.textContent = "此版本没有提供发布资产指纹；请只从项目 GitHub 发布页下载，并自行确认文件来源。";
@@ -948,14 +1034,71 @@
       integrity.hidden = true;
     }
 
+    const progressBox = byId("update-progress");
+    const progressTitle = byId("update-progress-title");
+    const progressPercent = byId("update-progress-percent");
+    const progressTrack = byId("update-progress-track");
+    const progressFill = byId("update-progress-fill");
+    const progressMessage = byId("update-progress-message");
+    const showProgress = available && installing && canInstall;
+    progressBox.hidden = !showProgress;
+    progressBox.classList.remove("is-indeterminate");
+    progressTrack.classList.remove("is-indeterminate");
+    if (showProgress) {
+      const effectiveState = updateInstallStarting ? "downloading" : installState;
+      let progress = Number(update.install_progress);
+      if (!Number.isFinite(progress)) progress = 0;
+      progress = Math.max(0, Math.min(100, progress));
+      if (effectiveState !== "downloading") progress = 100;
+      const indeterminate = effectiveState === "downloading" && progress <= 0;
+      const titles = { downloading: "正在下载更新包", verifying: "正在核对并解压", installing: "正在替换程序", restarting: "正在重启课藏" };
+      progressTitle.textContent = updateInstallStarting ? "正在准备安装" : titles[effectiveState] || "正在更新";
+      progressPercent.textContent = indeterminate ? "" : `${Math.round(progress)}%`;
+      progressMessage.textContent = updateInstallStarting ? "正在启动安装程序，请保持课藏运行…" : (update.install_message || "正在更新课藏…");
+      progressBox.classList.toggle("is-indeterminate", indeterminate);
+      progressTrack.classList.toggle("is-indeterminate", indeterminate);
+      progressTrack.hidden = false;
+      if (indeterminate) {
+        progressTrack.removeAttribute("aria-valuenow");
+        progressFill.style.width = "";
+      } else {
+        progressTrack.setAttribute("aria-valuenow", String(Math.round(progress)));
+        progressFill.style.width = `${progress}%`;
+      }
+    } else {
+      progressTrack.hidden = true;
+      progressFill.style.width = "0";
+    }
+
     const guidance = byId("update-guidance");
     guidance.textContent = "";
     if (available) {
       guidance.hidden = false;
-      if (update.download_url) {
+      if (updateInstallStarting && canInstall) {
         const title = document.createElement("strong");
-        title.textContent = "下载后如何更新：";
-        guidance.append(title, `退出正在运行的课藏，下载并核对压缩包；解压后保留旧程序同目录的隐藏凭据和目录缓存文件，用新程序替换旧程序。若新程序放在新目录，请把旧目录的文件一起移过去。登录态与设置会保留；课迹目录和内置快照由新版本自带。`);
+        title.textContent = "正在启动安装：";
+        guidance.append(title, "课藏即将自动下载、校验并替换程序。请保持程序运行，不要同时打开多个课藏或手动解压。");
+      } else if (activeInstall && canInstall) {
+        const title = document.createElement("strong");
+        if (installState === "restarting") {
+          title.textContent = "正在重启：";
+          guidance.append(title, "新版本已通过校验并写入磁盘，课藏正在启动新版本。登录态、目录缓存、设置和已下载的教材都会保留；若等待过久，请手动重新打开课藏。");
+        } else {
+          title.textContent = "更新进行中：";
+          guidance.append(title, "请保持课藏运行，不要重复点击或手动解压。只有摘要与 SHA-256 均匹配且新程序自检通过后才会替换；任何一步失败都会保留旧版本。");
+        }
+      } else if (installFailed) {
+        const title = document.createElement("strong");
+        title.textContent = "旧版本未被破坏：";
+        guidance.append(title, `${updateInstallErrorMessage()}可以点击“重试安装”，或使用“手动下载压缩包”从发布页下载。登录态、目录缓存、设置和教材都保留。`);
+      } else if (canInstall) {
+        const title = document.createElement("strong");
+        title.textContent = "安装时会发生什么：";
+        guidance.append(title, "课藏会核对 GitHub Release 资产摘要与 SHA-256，校验通过后解压当前平台程序，确认新版本能运行后替换并自动重启。登录态、目录缓存、设置和已下载的教材都保留；升级时请不要同时打开多个课藏。");
+      } else if (update.download_url) {
+        const title = document.createElement("strong");
+        title.textContent = "需要手动更新：";
+        guidance.append(title, "当前发布没有为这个平台提供可自动校验的安装包。请退出课藏，手动下载压缩包并核对 SHA-256；解压后保留旧程序同目录的隐藏凭据与目录缓存，用新程序替换旧程序。登录态与设置会保留。");
       } else {
         guidance.textContent = "这个 Release 没有提供当前平台（系统与架构）的下载资产。请打开项目发布页查看支持的平台与安装方式；不要从来源不明的地址下载同名文件。";
       }
@@ -965,8 +1108,154 @@
     } else {
       guidance.hidden = true;
     }
-    retry.hidden = updateBusy || update.status === "disabled" || update.status === "unchecked";
-    retry.disabled = updateBusy;
+    retry.hidden = updateBusy || installing || installFailed || update.status === "disabled" || update.status === "unchecked";
+    retry.disabled = updateBusy || installing;
+  }
+
+  function updateWait(milliseconds) {
+    return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+  }
+
+  async function fetchUpdateStatus() {
+    const response = await fetch("/api/update/status", { cache: "no-store", headers: { Accept: "application/json" } });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    if (!data || typeof data !== "object") throw new Error("invalid update response");
+    return data;
+  }
+
+  async function waitForUpdateRestart() {
+    const previousVersion = update.current_version || "";
+    const target = update.latest_version || "";
+    const deadline = Date.now() + 90000;
+    update = { ...update, install_state: "restarting", install_progress: 100, install_message: "更新已安装，正在重启课藏…" };
+    renderUpdate();
+    while (Date.now() < deadline) {
+      await updateWait(700);
+      try {
+        const data = await fetchUpdateStatus();
+        if (data.install_state === "error") {
+          update = data;
+          updateInstallStarting = false;
+          renderUpdate();
+          showToast("自动重启没有完成；新版本已写入磁盘，请手动重新打开课藏。");
+          return;
+        }
+        if (!data.install_state && data.current_version && data.current_version !== previousVersion) {
+          window.location.reload();
+          return;
+        }
+        if (data.install_state && data.install_state !== "restarting") {
+          update = data;
+          renderUpdate();
+        }
+      } catch (_) {
+        // The old process releases the port before the new one starts listening.
+      }
+    }
+    update = {
+      ...update,
+      install_state: "error",
+      install_message: `等待自动重启超时。${target ? `新版本 ${target}` : "更新"}已经通过校验并写入磁盘，请手动重新打开课藏。`,
+    };
+    updateInstallStarting = false;
+    renderUpdate();
+    showToast("等待自动重启超时；请手动重新打开课藏。");
+  }
+
+  async function pollUpdateInstall() {
+    if (updateInstallPolling) return;
+    updateInstallPolling = true;
+    let disconnected = 0;
+    try {
+      while (updateInstallIsActive()) {
+        if (update.install_state === "restarting") {
+          await waitForUpdateRestart();
+          return;
+        }
+        await updateWait(500);
+        let data;
+        try {
+          data = await fetchUpdateStatus();
+          disconnected = 0;
+        } catch (_) {
+          disconnected += 1;
+          if (update.install_state === "restarting" || disconnected >= 2) {
+            await waitForUpdateRestart();
+            return;
+          }
+          continue;
+        }
+        update = data;
+        if (update.install_state === "error") {
+          updateInstallStarting = false;
+          renderUpdate();
+          showToast("自动更新没有完成；旧版本仍可正常使用。");
+          return;
+        }
+        if (!update.install_state) {
+          updateInstallStarting = false;
+          renderUpdate();
+          window.location.reload();
+          return;
+        }
+        renderUpdate();
+      }
+    } finally {
+      updateInstallPolling = false;
+    }
+  }
+
+  async function installUpdate() {
+    if (updateInstallStarting || updateInstallIsActive(update.install_state) || !updateCanInstall()) return;
+    updateInstallStarting = true;
+    renderUpdate();
+    try {
+      const response = await fetch("/api/update/install", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+      });
+      let data = {};
+      try { data = await response.json(); } catch (_) { /* handled below */ }
+      if (!response.ok) {
+        if (response.status === 409) {
+          try {
+            const latestStatus = await fetchUpdateStatus();
+            updateInstallStarting = false;
+            update = latestStatus;
+            renderUpdate();
+            if (update.install_state === "restarting") await waitForUpdateRestart();
+            else if (updateInstallIsActive(update.install_state)) pollUpdateInstall();
+            else showToast(data.error || "当前没有可以安装的更新，请先重新检查。");
+            return;
+          } catch (_) { /* fall through with the original error */ }
+        }
+        throw new Error(data.error || `无法启动自动更新（HTTP ${response.status}）`);
+      }
+      if (!data || typeof data !== "object") throw new Error("本地服务返回了无法识别的安装响应。");
+      update = data;
+      updateInstallStarting = false;
+      renderUpdate();
+      if (update.install_state === "error") {
+        showToast(update.install_message || "自动更新没有完成；旧版本仍可正常使用。");
+      } else if (update.install_state === "restarting") {
+        await waitForUpdateRestart();
+      } else if (updateInstallIsActive(update.install_state)) {
+        pollUpdateInstall();
+      } else {
+        window.location.reload();
+      }
+    } catch (error) {
+      updateInstallStarting = false;
+      update = {
+        ...update,
+        install_state: "error",
+        install_message: `无法启动自动更新：${error.message || "本地服务没有响应。"}旧版本仍可使用，可稍后重试或手动下载。`,
+      };
+      renderUpdate();
+      showToast("自动更新没有启动；旧版本仍可正常使用。");
+    }
   }
 
   function openUpdateDialog() {
@@ -1320,6 +1609,7 @@
 
     byId("update-banner-button").addEventListener("click", openUpdateDialog);
     byId("update-check-button").addEventListener("click", () => refreshUpdate(true, { openDialog: true }));
+    byId("update-install").addEventListener("click", installUpdate);
     byId("update-retry").addEventListener("click", () => refreshUpdate(true, { openDialog: false }));
     byId("update-close").addEventListener("click", () => byId("update-dialog").close());
     byId("update-close-button").addEventListener("click", () => byId("update-dialog").close());

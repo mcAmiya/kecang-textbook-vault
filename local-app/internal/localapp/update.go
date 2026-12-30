@@ -39,20 +39,24 @@ var (
 // notes are plain text and links are built or validated by the backend; the
 // web page never renders GitHub's response as HTML.
 type UpdateStatus struct {
-	CurrentVersion string `json:"current_version"`
-	LatestVersion  string `json:"latest_version,omitempty"`
-	Available      bool   `json:"available"`
-	Status         string `json:"status"`
-	ReleaseURL     string `json:"release_url,omitempty"`
-	DownloadURL    string `json:"download_url,omitempty"`
-	DownloadName   string `json:"download_name,omitempty"`
-	AssetSHA256    string `json:"asset_sha256,omitempty"`
-	ChecksumURL    string `json:"checksum_url,omitempty"`
-	ReleaseNotes   string `json:"release_notes,omitempty"`
-	PublishedAt    string `json:"published_at,omitempty"`
-	CheckedAt      string `json:"checked_at,omitempty"`
-	Stale          bool   `json:"stale,omitempty"`
-	Message        string `json:"message,omitempty"`
+	CurrentVersion  string `json:"current_version"`
+	LatestVersion   string `json:"latest_version,omitempty"`
+	Available       bool   `json:"available"`
+	Status          string `json:"status"`
+	ReleaseURL      string `json:"release_url,omitempty"`
+	DownloadURL     string `json:"download_url,omitempty"`
+	DownloadName    string `json:"download_name,omitempty"`
+	AssetSHA256     string `json:"asset_sha256,omitempty"`
+	ChecksumURL     string `json:"checksum_url,omitempty"`
+	CanInstall      bool   `json:"can_install,omitempty"`
+	InstallState    string `json:"install_state,omitempty"`
+	InstallMessage  string `json:"install_message,omitempty"`
+	InstallProgress int    `json:"install_progress,omitempty"`
+	ReleaseNotes    string `json:"release_notes,omitempty"`
+	PublishedAt     string `json:"published_at,omitempty"`
+	CheckedAt       string `json:"checked_at,omitempty"`
+	Stale           bool   `json:"stale,omitempty"`
+	Message         string `json:"message,omitempty"`
 }
 
 type githubRelease struct {
@@ -335,6 +339,7 @@ func (a *App) fetchUpdateStatus(ctx context.Context) UpdateStatus {
 			}
 		}
 	}
+	status.CanInstall = status.DownloadURL != "" && status.AssetSHA256 != ""
 	return status
 }
 
@@ -343,7 +348,7 @@ func (a *App) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodGet)
 		return
 	}
-	writeJSON(w, http.StatusOK, a.CheckUpdate(r.Context(), false))
+	writeJSON(w, http.StatusOK, a.withUpdateInstallProgress(a.CheckUpdate(r.Context(), false)))
 }
 
 func (a *App) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
@@ -351,5 +356,5 @@ func (a *App) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodPost)
 		return
 	}
-	writeJSON(w, http.StatusOK, a.CheckUpdate(r.Context(), true))
+	writeJSON(w, http.StatusOK, a.withUpdateInstallProgress(a.CheckUpdate(r.Context(), true)))
 }

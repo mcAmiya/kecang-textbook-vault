@@ -88,7 +88,7 @@ func TestUpdateFetchAvailableAndOfficialLinks(t *testing.T) {
 	if status.Status != "available" || !status.Available || status.CurrentVersion != "v0.1.1" || status.LatestVersion != "v0.2.0" {
 		t.Fatalf("unexpected status: %+v", status)
 	}
-	if status.DownloadURL != archiveURL || status.DownloadName != asset || status.AssetSHA256 != digest || status.ChecksumURL != checksumURL {
+	if status.DownloadURL != archiveURL || status.DownloadName != asset || status.AssetSHA256 != digest || status.ChecksumURL != checksumURL || !status.CanInstall {
 		t.Fatalf("unexpected verified release assets: %+v", status)
 	}
 	if status.ReleaseURL != "https://github.com/"+officialUpdateRepository+"/releases/tag/v0.2.0" || status.PublishedAt != "2026-12-31T01:00:00Z" {
@@ -131,7 +131,7 @@ func TestUpdateFetchCurrentDevelopmentAndInvalidPlatformAsset(t *testing.T) {
 	}
 
 	unsafe := newUpdateTestApp(t, server.URL, "v0.1.1")
-	if status := unsafe.CheckUpdate(context.Background(), true); status.Status != "available" || !status.Available || status.DownloadURL != "" || status.ChecksumURL != "" || status.AssetSHA256 != "" {
+	if status := unsafe.CheckUpdate(context.Background(), true); status.Status != "available" || !status.Available || status.DownloadURL != "" || status.ChecksumURL != "" || status.AssetSHA256 != "" || status.CanInstall {
 		t.Fatalf("untrusted asset URL leaked into download fields: %+v", status)
 	}
 }

@@ -49,6 +49,7 @@ type Options struct {
 	UpdateURL          string
 	UpdateRepository   string
 	DisableUpdateCheck bool
+	UpdateReady        func(targetVersion string)
 }
 
 // VersionOption is one downloadable choice for a book. Current versions use
@@ -173,6 +174,15 @@ type App struct {
 	updateNextCheck  time.Time
 	updateHasSuccess bool
 
+	updateInstallMu      sync.Mutex
+	updateInstall        updateInstallProgress
+	updateInstallClient  *http.Client
+	updateInstallTimeout time.Duration
+	updateExecutableFn   func() (string, error)
+	updatePrepareFn      func(context.Context, string, UpdateStatus, updateProgressFunc) (string, func(), error)
+	updateReplaceFn      func(string, string) error
+	updateReady          func(string)
+
 	credentialMu   sync.Mutex
 	refreshMu      sync.Mutex
 	mu             sync.Mutex
@@ -226,20 +236,24 @@ func New(opts Options) (*App, error) {
 		}
 	}
 	a := &App{
-		tokenPath:        opts.TokenPath,
-		outDir:           outDir,
-		qrTimeout:        loginTimeout,
-		version:          version,
-		updateURL:        updateURL,
-		updateRepository: updateRepository,
-		updateDisabled:   opts.DisableUpdateCheck,
-		updateClient:     &http.Client{Timeout: defaultUpdateTimeout},
-		updateTimeout:    defaultUpdateTimeout,
-		updateState:      UpdateStatus{CurrentVersion: version, Status: "unchecked", Message: "尚未检查更新。"},
-		books:            make(map[string]CatalogBook, len(opts.Catalog.Books)),
-		sources:          make(map[string]map[string]sourceOption, len(opts.Catalog.Books)),
-		loadFn:           smartedu.LoadCredentials,
-		saveFn:           smartedu.SaveCredentials,
+		tokenPath:            opts.TokenPath,
+		outDir:               outDir,
+		qrTimeout:            loginTimeout,
+		version:              version,
+		updateURL:            updateURL,
+		updateRepository:     updateRepository,
+		updateDisabled:       opts.DisableUpdateCheck,
+		updateClient:         &http.Client{Timeout: defaultUpdateTimeout},
+		updateTimeout:        defaultUpdateTimeout,
+		updateState:          UpdateStatus{CurrentVersion: version, Status: "unchecked", Message: "尚未检查更新。"},
+		updateInstallClient:  &http.Client{},
+		updateInstallTimeout: defaultUpdateInstallTimeout,
+		updateExecutableFn:   updateCurrentExecutable,
+		updateReady:          opts.UpdateReady,
+		books:                make(map[string]CatalogBook, len(opts.Catalog.Books)),
+		sources:              make(map[string]map[string]sourceOption, len(opts.Catalog.Books)),
+		loadFn:               smartedu.LoadCredentials,
+		saveFn:               smartedu.SaveCredentials,
 		loginFn: func(ctx context.Context, lo smartedu.LoginOptions) (*smartedu.Credentials, error) {
 			return smartedu.NewClient().Login(ctx, lo)
 		},
@@ -258,6 +272,8 @@ func New(opts Options) (*App, error) {
 		nowFn:      time.Now,
 		login:      loginSession{Status: "idle", Message: "尚未开始登录"},
 	}
+	a.updatePrepareFn = a.prepareUpdate
+	a.updateReplaceFn = replaceUpdateExecutable
 	a.catalog = catalogResponse{GeneratedAt: opts.Catalog.GeneratedAt, Taxonomy: opts.Catalog.Taxonomy}
 	a.catalog.Books = make([]CatalogBook, 0, len(opts.Catalog.Books))
 	for _, book := range opts.Catalog.Books {
@@ -812,6 +828,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("/api/download", a.handleDownload)
 	mux.HandleFunc("/api/update/status", a.handleUpdateStatus)
 	mux.HandleFunc("/api/update/check", a.handleUpdateCheck)
+	mux.HandleFunc("/api/update/install", a.handleUpdateInstall)
 	mux.HandleFunc("/", a.handleStatic)
 	return a.secure(mux)
 }
