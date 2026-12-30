@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -36,6 +37,19 @@ var defaultCatalogURL string
 var version = "dev"
 var defaultUpdateURL = "https://api.github.com/repos/mcAmiya/kecang-textbook-vault/releases/latest"
 var defaultUpdateRepository = "mcAmiya/kecang-textbook-vault"
+
+const (
+	defaultListenAddr    = "127.0.0.1:8765"
+	portFallbackAttempts = 20
+)
+
+// These are variables so port-conflict tests can run without waiting for the
+// production grace period. The updated process normally binds as soon as the
+// old process closes its listener, before its five-second HTTP shutdown ends.
+var (
+	updatePortReleaseWait   = 4 * time.Second
+	updatePortRetryInterval = 100 * time.Millisecond
+)
 
 func main() {
 	if err := run(); err != nil {
@@ -61,7 +75,7 @@ func run() error {
 	catalogCache := flag.String("cache", defaultCatalogCache, "课迹目录的加密缓存路径")
 	tokenPath := flag.String("token", defaultToken, "本机扫码凭据路径（不会通过网页返回）")
 	outDir := flag.String("out", filepath.Join(home, "Downloads", "kecang"), "PDF 下载目录")
-	addr := flag.String("addr", "127.0.0.1:8765", "仅限回环地址的监听地址")
+	addr := flag.String("addr", defaultListenAddr, "首选回环监听地址；端口占用时自动改用邻近空闲端口")
 	noOpen := flag.Bool("no-open", false, "只启动服务，不自动打开浏览器")
 	updateDefault := os.Getenv("KECANG_UPDATE_URL")
 	if updateDefault == "" {
@@ -76,15 +90,8 @@ func run() error {
 		return nil
 	}
 
-	host, _, err := net.SplitHostPort(*addr)
-	if err != nil {
-		return fmt.Errorf("监听地址无效：%w", err)
-	}
-	if host != "localhost" {
-		ip := net.ParseIP(host)
-		if ip == nil || !ip.IsLoopback() {
-			return errors.New("为保护本机登录态，-addr 必须是 127.0.0.1、::1 或 localhost")
-		}
+	if err := validateLoopbackListenAddress(*addr); err != nil {
+		return err
 	}
 
 	source := *catalogSource
@@ -129,9 +136,22 @@ func run() error {
 		return err
 	}
 
-	listener, err := listenForServer(*addr, os.Getenv("KECANG_UPDATE_RESTART") == "1")
+	afterUpdate := os.Getenv("KECANG_UPDATE_RESTART") == "1"
+	// A restarted process inherits the address that the previous process was
+	// actually serving on, which may differ from its preferred -addr. This is
+	// essential both after an earlier fallback and when -addr used port 0.
+	preferredAddr := *addr
+	usingRestartAddr := false
+	if afterUpdate {
+		if restartAddr := strings.TrimSpace(os.Getenv("KECANG_UPDATE_ADDR")); restartAddr != "" &&
+			validateLoopbackListenAddress(restartAddr) == nil {
+			preferredAddr = restartAddr
+			usingRestartAddr = true
+		}
+	}
+	listener, portFallback, err := listenForServer(preferredAddr, afterUpdate)
 	if err != nil {
-		return fmt.Errorf("无法监听 %s：%w", *addr, err)
+		return fmt.Errorf("无法监听 %s：%w", preferredAddr, err)
 	}
 	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
 	if !ok || !tcpAddr.IP.IsLoopback() {
@@ -139,6 +159,7 @@ func run() error {
 		return errors.New("监听地址不是回环地址，已拒绝启动")
 	}
 	schemeHost := listener.Addr().String()
+	actualAddr := listener.Addr().String()
 	pageURL := "http://" + schemeHost + "/"
 	server := &http.Server{
 		Handler:           app.Handler(),
@@ -147,6 +168,9 @@ func run() error {
 	}
 	fmt.Printf("课藏 · 只看签名目录，按需取回官方教材\n")
 	fmt.Printf("版本：%s（确认更新后会下载、校验、替换并自动重启）\n", version)
+	if portFallback {
+		fmt.Printf("端口提示：%s 已被占用或暂不可用，已自动改用 %s\n", preferredAddr, pageURL)
+	}
 	fmt.Printf("打开：%s\n", pageURL)
 	fmt.Printf("目录：%s（%s；快照 %s，%d 本教材）\n", loaded.URL, catalogStatusText(loaded), catalog.GeneratedAt, len(catalog.Books))
 	if loaded.Notice != "" {
@@ -173,7 +197,8 @@ func run() error {
 		defer cancel()
 		_ = server.Shutdown(shutdownCtx)
 	}()
-	if !*noOpen && os.Getenv("KECANG_SUPPRESS_BROWSER") != "1" {
+	browserSuppressed := os.Getenv("KECANG_SUPPRESS_BROWSER") == "1"
+	if shouldOpenBrowser(*noOpen, browserSuppressed, afterUpdate, usingRestartAddr, portFallback) {
 		go func() {
 			time.Sleep(350 * time.Millisecond)
 			if err := openBrowser(pageURL); err != nil {
@@ -186,7 +211,7 @@ func run() error {
 	}
 	select {
 	case target := <-updateReady:
-		if err := launchRestartedApp(selfPath); err != nil {
+		if err := launchRestartedApp(selfPath, actualAddr); err != nil {
 			return fmt.Errorf("更新 %s 已写入磁盘，但自动重启失败，请手动重新打开课藏：%w", target, err)
 		}
 		fmt.Printf("已更新到 %s，正在自动重启…\n", target)
@@ -195,22 +220,82 @@ func run() error {
 	return nil
 }
 
-// listenForServer normally binds exactly once. A process started by the
-// in-app updater waits briefly for the previous process to release the port.
-func listenForServer(address string, afterUpdate bool) (net.Listener, error) {
-	deadline := time.Now().Add(20 * time.Second)
+func validateLoopbackListenAddress(address string) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("监听地址无效：%w", err)
+	}
+	if host != "localhost" {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return errors.New("为保护本机登录态，-addr 必须是 127.0.0.1、::1 或 localhost")
+		}
+	}
+	return nil
+}
+
+func shouldOpenBrowser(noOpen, browserSuppressed, afterUpdate, usingRestartAddr, portFallback bool) bool {
+	if noOpen {
+		return false
+	}
+	// During an update the already-open page reloads itself if the new process
+	// kept the same port. If it had to fall back to another port, that old page
+	// can no longer reach the server, so open the new address in a fresh tab.
+	updatedTabCanReconnect := afterUpdate && usingRestartAddr && !portFallback
+	return !browserSuppressed || (afterUpdate && !updatedTabCanReconnect)
+}
+
+// listenForServer prefers address. If its port is occupied, it tries the next
+// 20 ports on the same loopback host and finally lets the OS choose a free
+// port. A process started by the in-app updater first waits briefly for the
+// previous process to release the port it was actually using.
+func listenForServer(address string, afterUpdate bool) (net.Listener, bool, error) {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, false, err
+	}
+	port, convErr := strconv.Atoi(portText)
+	if convErr != nil || port < 0 || port > 65535 {
+		listener, listenErr := net.Listen("tcp", address)
+		return listener, false, listenErr
+	}
+	deadline := time.Now().Add(updatePortReleaseWait)
 	for {
 		listener, err := net.Listen("tcp", address)
-		if err == nil || !afterUpdate || time.Now().After(deadline) {
-			return listener, err
+		if err == nil {
+			return listener, false, nil
 		}
-		time.Sleep(200 * time.Millisecond)
+		if port == 0 || !isAddressInUse(err) {
+			return nil, false, err
+		}
+		if afterUpdate && time.Now().Before(deadline) {
+			time.Sleep(updatePortRetryInterval)
+			continue
+		}
+		for offset := 1; offset <= portFallbackAttempts && port+offset <= 65535; offset++ {
+			candidate := net.JoinHostPort(host, strconv.Itoa(port+offset))
+			listener, nextErr := net.Listen("tcp", candidate)
+			if nextErr == nil {
+				return listener, true, nil
+			}
+			if !isAddressInUse(nextErr) {
+				break
+			}
+		}
+		listener, ephemeralErr := net.Listen("tcp", net.JoinHostPort(host, "0"))
+		if ephemeralErr == nil {
+			return listener, true, nil
+		}
+		return nil, false, err
 	}
 }
 
-func launchRestartedApp(executable string) error {
+func launchRestartedApp(executable, actualAddress string) error {
 	cmd := exec.Command(executable, os.Args[1:]...)
 	cmd.Env = append(os.Environ(), "KECANG_UPDATE_RESTART=1", "KECANG_SUPPRESS_BROWSER=1")
+	if actualAddress != "" {
+		cmd.Env = append(cmd.Env, "KECANG_UPDATE_ADDR="+actualAddress)
+	}
 	detachProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
