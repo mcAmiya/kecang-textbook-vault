@@ -1352,6 +1352,9 @@
       }).join("")
       : `<p class="version-note">本次请求没有返回结果。</p>`;
     const dialog = byId("result-dialog");
+    const openFolder = byId("result-open-folder");
+    openFolder.hidden = succeeded === 0;
+    openFolder.disabled = false;
     if (typeof dialog.showModal === "function") {
       if (!dialog.open) dialog.showModal();
     } else {
@@ -1442,6 +1445,29 @@
     } finally {
       downloadBusy = false;
       updateBatchBar();
+    }
+  }
+
+  async function openResultFolder() {
+    const button = byId("result-open-folder");
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const response = await fetch("/api/open-folder", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: "{}",
+      });
+      let data = {};
+      try { data = await response.json(); } catch (_) { /* handled below */ }
+      if (!response.ok) {
+        showToast(data.error || "无法打开下载文件夹，请手动打开结果中的保存位置。");
+      }
+    } catch (_) {
+      showToast("无法连接本地服务打开文件夹，请手动打开结果中的下载目录。");
+    } finally {
+      button.disabled = false;
     }
   }
 
@@ -1619,6 +1645,7 @@
 
     byId("result-close").addEventListener("click", () => byId("result-dialog").close());
     byId("result-ok").addEventListener("click", () => byId("result-dialog").close());
+    byId("result-open-folder").addEventListener("click", openResultFolder);
     byId("result-dialog").addEventListener("click", (event) => {
       if (event.target === byId("result-dialog")) byId("result-dialog").close();
     });
@@ -1672,6 +1699,14 @@
     loadCatalog();
     refreshAuth();
     refreshUpdate(false);
+    const checkUpdatesInBackground = () => {
+      if (document.hidden || updateBusy || updateInstallStarting || updateInstallIsActive(update.install_state)) return;
+      refreshUpdate(false);
+    };
+    window.setInterval(checkUpdatesInBackground, 30 * 60 * 1000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) checkUpdatesInBackground();
+    });
   }
 
   if (document.readyState === "loading") {

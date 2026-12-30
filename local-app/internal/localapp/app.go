@@ -50,6 +50,7 @@ type Options struct {
 	UpdateRepository   string
 	DisableUpdateCheck bool
 	UpdateReady        func(targetVersion string)
+	OpenFolder         func(path string) error
 }
 
 // VersionOption is one downloadable choice for a book. Current versions use
@@ -182,6 +183,7 @@ type App struct {
 	updatePrepareFn      func(context.Context, string, UpdateStatus, updateProgressFunc) (string, func(), error)
 	updateReplaceFn      func(string, string) error
 	updateReady          func(string)
+	openFolderFn         func(string) error
 
 	credentialMu   sync.Mutex
 	refreshMu      sync.Mutex
@@ -250,6 +252,7 @@ func New(opts Options) (*App, error) {
 		updateInstallTimeout: defaultUpdateInstallTimeout,
 		updateExecutableFn:   updateCurrentExecutable,
 		updateReady:          opts.UpdateReady,
+		openFolderFn:         opts.OpenFolder,
 		books:                make(map[string]CatalogBook, len(opts.Catalog.Books)),
 		sources:              make(map[string]map[string]sourceOption, len(opts.Catalog.Books)),
 		loadFn:               smartedu.LoadCredentials,
@@ -274,6 +277,9 @@ func New(opts Options) (*App, error) {
 	}
 	a.updatePrepareFn = a.prepareUpdate
 	a.updateReplaceFn = replaceUpdateExecutable
+	if a.openFolderFn == nil {
+		a.openFolderFn = openFolder
+	}
 	a.catalog = catalogResponse{GeneratedAt: opts.Catalog.GeneratedAt, Taxonomy: opts.Catalog.Taxonomy}
 	a.catalog.Books = make([]CatalogBook, 0, len(opts.Catalog.Books))
 	for _, book := range opts.Catalog.Books {
@@ -826,6 +832,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("/api/login", a.handleLoginStart)
 	mux.HandleFunc("/api/logout", a.handleLogout)
 	mux.HandleFunc("/api/download", a.handleDownload)
+	mux.HandleFunc("/api/open-folder", a.handleOpenFolder)
 	mux.HandleFunc("/api/update/status", a.handleUpdateStatus)
 	mux.HandleFunc("/api/update/check", a.handleUpdateCheck)
 	mux.HandleFunc("/api/update/install", a.handleUpdateInstall)
@@ -846,6 +853,35 @@ func methodNotAllowed(w http.ResponseWriter, allowed string) {
 
 func badRequest(w http.ResponseWriter, message string) {
 	writeJSON(w, http.StatusBadRequest, map[string]any{"error": message})
+}
+
+func (a *App) handleOpenFolder(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	info, err := os.Stat(a.outDir)
+	if err != nil {
+		status := http.StatusInternalServerError
+		message := "无法确认下载文件夹：" + err.Error()
+		if os.IsNotExist(err) {
+			status = http.StatusNotFound
+			message = "下载文件夹尚不存在，请先取回教材后再打开。"
+		}
+		writeJSON(w, status, map[string]any{"error": message, "path": a.outDir})
+		return
+	}
+	if !info.IsDir() {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "下载目录被同名文件占用，请检查：" + a.outDir, "path": a.outDir})
+		return
+	}
+	if err := a.openFolderFn(a.outDir); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"error": "无法自动打开下载文件夹，请手动打开：" + a.outDir, "path": a.outDir,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"opened": true, "path": a.outDir})
 }
 
 // OutputDir is exported for the command's startup status line and for tests.

@@ -102,6 +102,47 @@ func run() error {
 		source = defaultCatalogURL
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	selfPath, err := os.Executable()
+	if err != nil {
+		cancel()
+		return fmt.Errorf("无法确定当前课藏程序的位置：%w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(selfPath); err == nil {
+		selfPath = resolved
+	}
+	instance, addressPath, alreadyRunning, lockErr := acquireInstanceLock(selfPath)
+	if lockErr != nil {
+		// Existing installations can live in a read-only directory. Do not
+		// make such installations unusable just because they cannot create
+		// the advisory single-instance lock beside the executable.
+		fmt.Fprintf(os.Stderr, "提示：无法创建单实例锁（%v），仍会继续启动。\n", lockErr)
+	} else if alreadyRunning {
+		cancel()
+		openExisting := !*noOpen && os.Getenv("KECANG_SUPPRESS_BROWSER") != "1" &&
+			(os.Getenv("KECANG_OPEN_EXISTING") == "1" || !isUpdateRestart())
+		existingURL := waitForInstanceAddress(addressPath, 8*time.Second)
+		if existingURL == "" {
+			fmt.Println("课藏已经在启动或运行中；请稍候查看已打开的页面。")
+			return nil
+		}
+		fmt.Printf("课藏已经在运行：%s\n", existingURL)
+		if openExisting {
+			if err := openBrowser(existingURL); err != nil {
+				fmt.Fprintf(os.Stderr, "无法自动打开已有页面，请手动访问 %s（%v）\n", existingURL, err)
+			}
+		}
+		return nil
+	}
+	if instance != nil {
+		// The address is only meaningful while this process owns the lock.
+		_ = os.Remove(addressPath)
+		defer func() {
+			if instance != nil {
+				_ = os.Remove(addressPath)
+				_ = instance.Close()
+			}
+		}()
+	}
 	loaded, loadErr := localapp.LoadCatalogCached(ctx, *catalogCache, source, nil)
 	cancel()
 	if loadErr != nil {
@@ -111,13 +152,6 @@ func run() error {
 	updateDisabled := strings.EqualFold(strings.TrimSpace(*updateURL), "off")
 	if updateDisabled {
 		*updateURL = ""
-	}
-	selfPath, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("无法确定当前课藏程序的位置：%w", err)
-	}
-	if resolved, err := filepath.EvalSymlinks(selfPath); err == nil {
-		selfPath = resolved
 	}
 	updateReady := make(chan string, 1)
 	go cleanupOldUpdateBackups(selfPath)
@@ -171,6 +205,11 @@ func run() error {
 	if portFallback {
 		fmt.Printf("端口提示：%s 已被占用或暂不可用，已自动改用 %s\n", preferredAddr, pageURL)
 	}
+	if instance != nil && addressPath != "" {
+		if err := writeInstanceAddress(addressPath, pageURL); err != nil {
+			fmt.Fprintf(os.Stderr, "提示：无法保存本机页面地址（%v）；重复启动时可能无法直接打开已有页面。\n", err)
+		}
+	}
 	fmt.Printf("打开：%s\n", pageURL)
 	fmt.Printf("目录：%s（%s；快照 %s，%d 本教材）\n", loaded.URL, catalogStatusText(loaded), catalog.GeneratedAt, len(catalog.Books))
 	if loaded.Notice != "" {
@@ -211,6 +250,13 @@ func run() error {
 	}
 	select {
 	case target := <-updateReady:
+		// Release the lock before the child starts; otherwise it would see a
+		// running instance and refuse to take over after the update.
+		if instance != nil {
+			_ = os.Remove(addressPath)
+			_ = instance.Close()
+			instance = nil
+		}
 		if err := launchRestartedApp(selfPath, actualAddr); err != nil {
 			return fmt.Errorf("更新 %s 已写入磁盘，但自动重启失败，请手动重新打开课藏：%w", target, err)
 		}
@@ -218,6 +264,10 @@ func run() error {
 	default:
 	}
 	return nil
+}
+
+func isUpdateRestart() bool {
+	return os.Getenv("KECANG_UPDATE_RESTART") == "1"
 }
 
 func validateLoopbackListenAddress(address string) error {
