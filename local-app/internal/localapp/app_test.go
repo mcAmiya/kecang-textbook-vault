@@ -603,7 +603,7 @@ func TestEmbeddedUIAndCSP(t *testing.T) {
 	for _, tc := range []struct {
 		path, contentType, want string
 	}{
-		{"/", "text/html", "课本索引"},
+		{"/", "text/html", "课藏"},
 		{"/app.js", "text/javascript", "/api/catalog"},
 		{"/style.css", "text/css", "--ink"},
 		{"/favicon.svg", "image/svg+xml", "<svg"},

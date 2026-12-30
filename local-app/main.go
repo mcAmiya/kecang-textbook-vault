@@ -90,7 +90,7 @@ func run() error {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	fmt.Printf("课本索引 · 本地取回\n")
+	fmt.Printf("课藏 · 官方教材本地取回\n")
 	fmt.Printf("打开：%s\n", pageURL)
 	fmt.Printf("目录：%s（%d 本在架教材）\n", *statePath, len(state.Books))
 	fmt.Printf("下载：%s\n", app.OutputDir())
