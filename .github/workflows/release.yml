@@ -1,0 +1,99 @@
+name: Build desktop app
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.goos }}-${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: darwin
+            goarch: arm64
+            archive: tar.gz
+            ext: ""
+          - goos: darwin
+            goarch: amd64
+            archive: tar.gz
+            ext: ""
+          - goos: linux
+            goarch: amd64
+            archive: tar.gz
+            ext: ""
+          - goos: linux
+            goarch: arm64
+            archive: tar.gz
+            ext: ""
+          - goos: windows
+            goarch: amd64
+            archive: zip
+            ext: ".exe"
+          - goos: windows
+            goarch: arm64
+            archive: zip
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go test ./... -count=1
+
+      - name: Build single-file app
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          CATALOG_URL: https://${{ github.repository_owner }}.github.io/keji-textbook-index/data/catalog.json
+        run: |
+          set -euo pipefail
+          name="kecang-${GOOS}-${GOARCH}"
+          mkdir -p "dist/${name}"
+          go build -trimpath \
+            -ldflags "-s -w -X main.defaultCatalogURL=${CATALOG_URL}" \
+            -o "dist/${name}/kecang${{ matrix.ext }}" ./local-app
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd "dist/${name}" && zip -q "../${name}.zip" "kecang${{ matrix.ext }}")
+          else
+            tar -C "dist/${name}" -czf "dist/${name}.tar.gz" "kecang"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kecang-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/kecang-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          files=$(find artifacts -type f | sort)
+          gh release create "$GITHUB_REF_NAME" $files --generate-notes --title "课藏 $GITHUB_REF_NAME"
