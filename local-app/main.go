@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -29,6 +30,12 @@ import (
 // address of the same owner's 课迹 repository. Source builds leave it empty
 // and must pass -catalog once; later launches remember the cached source.
 var defaultCatalogURL string
+
+// version and the update endpoint are injected by the release workflow.
+// Source builds show "dev" and check the official project's latest release.
+var version = "dev"
+var defaultUpdateURL = "https://api.github.com/repos/mcAmiya/kecang-textbook-vault/releases/latest"
+var defaultUpdateRepository = "mcAmiya/kecang-textbook-vault"
 
 func main() {
 	if err := run(); err != nil {
@@ -56,6 +63,12 @@ func run() error {
 	outDir := flag.String("out", filepath.Join(home, "Downloads", "kecang"), "PDF 下载目录")
 	addr := flag.String("addr", "127.0.0.1:8765", "仅限回环地址的监听地址")
 	noOpen := flag.Bool("no-open", false, "只启动服务，不自动打开浏览器")
+	updateDefault := os.Getenv("KECANG_UPDATE_URL")
+	if updateDefault == "" {
+		updateDefault = defaultUpdateURL
+	}
+	updateURL := flag.String("update-url", updateDefault, "GitHub Releases API 地址；设为 off 可关闭更新检查")
+	updateRepository := flag.String("update-repository", defaultUpdateRepository, "发布页与下载链接所属的 GitHub 仓库（owner/repo）")
 	flag.Parse()
 
 	host, _, err := net.SplitHostPort(*addr)
@@ -83,7 +96,15 @@ func run() error {
 		return fmt.Errorf("加载课迹目录失败：%w", loadErr)
 	}
 	catalog := loaded.Site
-	app, err := localapp.New(localapp.Options{Catalog: catalog, TokenPath: *tokenPath, OutDir: *outDir})
+	updateDisabled := strings.EqualFold(strings.TrimSpace(*updateURL), "off")
+	if updateDisabled {
+		*updateURL = ""
+	}
+	app, err := localapp.New(localapp.Options{
+		Catalog: catalog, TokenPath: *tokenPath, OutDir: *outDir,
+		Version: version, UpdateURL: *updateURL, UpdateRepository: *updateRepository,
+		DisableUpdateCheck: updateDisabled,
+	})
 	if err != nil {
 		return err
 	}
@@ -105,6 +126,7 @@ func run() error {
 		IdleTimeout:       60 * time.Second,
 	}
 	fmt.Printf("课藏 · 只看签名目录，按需取回官方教材\n")
+	fmt.Printf("版本：%s（更新提醒只提示 GitHub 正式 Release，不会自动替换程序）\n", version)
 	fmt.Printf("打开：%s\n", pageURL)
 	fmt.Printf("目录：%s（%s；快照 %s，%d 本教材）\n", loaded.URL, catalogStatusText(loaded), catalog.GeneratedAt, len(catalog.Books))
 	if loaded.Notice != "" {

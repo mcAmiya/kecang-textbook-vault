@@ -48,6 +48,13 @@
   </header>
 
   <main>
+    <div class="update-banner" id="update-banner" role="status" aria-live="polite" hidden>
+      <div class="update-banner-copy">
+        <strong id="update-banner-title">课藏有新版本可用</strong>
+        <span id="update-banner-text"></span>
+      </div>
+      <button class="update-banner-button" id="update-banner-button" type="button">查看更新 <span aria-hidden="true">→</span></button>
+    </div>
     <section class="directory-head local-intro" aria-labelledby="page-title">
       <div class="directory-copy">
         <p class="eyebrow">国家中小学智慧教育平台 · 电子教材</p>
@@ -166,7 +173,8 @@
       </div>
       <div class="footer-meta">
         <span class="pulse-dot" aria-hidden="true"></span><span id="footer-sync">正在读取目录…</span><br>
-        <span>凭据和下载文件只保存在这台电脑</span>
+        <span>凭据和下载文件只保存在这台电脑</span><br>
+        <span class="footer-update-line"><span id="footer-version">课藏</span> · <button class="footer-update-button" id="update-check-button" type="button">检查更新</button></span>
       </div>
     </div>
   </footer>
@@ -226,6 +234,33 @@
         </div>
         <p class="account-privacy">二维码来自官方登录接口，仅用于本次登录。登录成功后，右上角只显示你的官方头像。</p>
       </section>
+    </div>
+  </dialog>
+
+  <dialog class="book-dialog update-dialog" id="update-dialog" aria-labelledby="update-title">
+    <div class="dialog-inner update-inner">
+      <button class="dialog-close" id="update-close" type="button" aria-label="关闭版本更新">×</button>
+      <p class="eyebrow">版本更新</p>
+      <h2 id="update-title">版本更新</h2>
+      <p class="update-summary" id="update-summary"></p>
+      <div id="update-available" hidden>
+        <div class="update-version-row">
+          <span class="update-version-pill" id="update-current"></span>
+          <span aria-hidden="true">→</span>
+          <span class="update-version-pill is-latest" id="update-latest"></span>
+        </div>
+        <div class="update-notes" id="update-notes"></div>
+        <p class="update-meta" id="update-meta" hidden></p>
+        <p class="update-integrity" id="update-integrity" hidden></p>
+      </div>
+      <p class="update-guidance" id="update-guidance" hidden></p>
+      <div class="account-actions update-actions">
+        <a class="button button-primary" id="update-download" target="_blank" rel="noopener noreferrer" hidden>下载本机版本</a>
+        <a class="button button-outline" id="update-release" target="_blank" rel="noopener noreferrer" hidden>打开发布页</a>
+        <a class="button button-outline" id="update-checksum" target="_blank" rel="noopener noreferrer" hidden>校验文件</a>
+        <button class="button button-outline" id="update-retry" type="button" hidden>重新检查</button>
+        <button class="button button-outline" id="update-close-button" type="button">关闭</button>
+      </div>
     </div>
   </dialog>
 </body>

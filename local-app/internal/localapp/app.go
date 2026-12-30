@@ -42,9 +42,13 @@ var webFiles embed.FS
 // Options configures a local App. No option is read from the repository state
 // except the already fetched metadata.
 type Options struct {
-	Catalog   *Site
-	TokenPath string
-	OutDir    string
+	Catalog            *Site
+	TokenPath          string
+	OutDir             string
+	Version            string
+	UpdateURL          string
+	UpdateRepository   string
+	DisableUpdateCheck bool
 }
 
 // VersionOption is one downloadable choice for a book. Current versions use
@@ -157,6 +161,17 @@ type App struct {
 	downloadFn func(context.Context, string, string, string, *http.Client) (smartedu.DownloadResult, error)
 	removeFn   func(string) error
 	nowFn      func() time.Time
+	version    string
+
+	updateURL        string
+	updateRepository string
+	updateDisabled   bool
+	updateClient     *http.Client
+	updateTimeout    time.Duration
+	updateMu         sync.Mutex
+	updateState      UpdateStatus
+	updateNextCheck  time.Time
+	updateHasSuccess bool
 
 	credentialMu   sync.Mutex
 	refreshMu      sync.Mutex
@@ -190,14 +205,41 @@ func New(opts Options) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	version := strings.TrimSpace(opts.Version)
+	if version == "" {
+		version = "dev"
+	}
+	updateRepository := strings.TrimSpace(opts.UpdateRepository)
+	if updateRepository == "" {
+		updateRepository = officialUpdateRepository
+	}
+	if !updateRepositoryPattern.MatchString(updateRepository) {
+		return nil, fmt.Errorf("更新检查仓库名无效：应为 owner/repo")
+	}
+	updateURL := strings.TrimSpace(opts.UpdateURL)
+	if updateURL == "" {
+		updateURL = officialUpdateURL
+	}
+	if !opts.DisableUpdateCheck {
+		if err := validateUpdateEndpoint(updateURL); err != nil {
+			return nil, fmt.Errorf("更新检查地址无效：%w", err)
+		}
+	}
 	a := &App{
-		tokenPath: opts.TokenPath,
-		outDir:    outDir,
-		qrTimeout: loginTimeout,
-		books:     make(map[string]CatalogBook, len(opts.Catalog.Books)),
-		sources:   make(map[string]map[string]sourceOption, len(opts.Catalog.Books)),
-		loadFn:    smartedu.LoadCredentials,
-		saveFn:    smartedu.SaveCredentials,
+		tokenPath:        opts.TokenPath,
+		outDir:           outDir,
+		qrTimeout:        loginTimeout,
+		version:          version,
+		updateURL:        updateURL,
+		updateRepository: updateRepository,
+		updateDisabled:   opts.DisableUpdateCheck,
+		updateClient:     &http.Client{Timeout: defaultUpdateTimeout},
+		updateTimeout:    defaultUpdateTimeout,
+		updateState:      UpdateStatus{CurrentVersion: version, Status: "unchecked", Message: "尚未检查更新。"},
+		books:            make(map[string]CatalogBook, len(opts.Catalog.Books)),
+		sources:          make(map[string]map[string]sourceOption, len(opts.Catalog.Books)),
+		loadFn:           smartedu.LoadCredentials,
+		saveFn:           smartedu.SaveCredentials,
 		loginFn: func(ctx context.Context, lo smartedu.LoginOptions) (*smartedu.Credentials, error) {
 			return smartedu.NewClient().Login(ctx, lo)
 		},
@@ -768,6 +810,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("/api/login", a.handleLoginStart)
 	mux.HandleFunc("/api/logout", a.handleLogout)
 	mux.HandleFunc("/api/download", a.handleDownload)
+	mux.HandleFunc("/api/update/status", a.handleUpdateStatus)
+	mux.HandleFunc("/api/update/check", a.handleUpdateCheck)
 	mux.HandleFunc("/", a.handleStatic)
 	return a.secure(mux)
 }

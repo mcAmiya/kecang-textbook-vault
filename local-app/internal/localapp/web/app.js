@@ -92,6 +92,8 @@
   const selected = new Map();
   let sessionPanelOpen = false;
   let auth = { logged_in: false, login: { status: "idle", message: "" } };
+  let update = { current_version: "", status: "unchecked", message: "" };
+  let updateBusy = false;
   let authEpoch = 0;
   let pollTimer = 0;
   let reauthPrompted = false;
@@ -809,6 +811,197 @@
     }
   }
 
+  /* ---------- release updates ---------- */
+
+  function setUpdateLink(element, url, text) {
+    const safe = safeHttpUrl(url);
+    if (!safe) {
+      element.hidden = true;
+      element.removeAttribute("href");
+      return;
+    }
+    element.href = safe;
+    element.textContent = text;
+    element.hidden = false;
+  }
+
+  function appendUpdateInline(root, text) {
+    const pattern = /\*\*([^*]+)\*\*|`([^`]+)`/g;
+    let last = 0;
+    let match;
+    while ((match = pattern.exec(text))) {
+      if (match.index > last) root.append(text.slice(last, match.index));
+      if (match[1] !== undefined) {
+        const strong = document.createElement("strong");
+        strong.textContent = match[1];
+        root.append(strong);
+      } else {
+        const code = document.createElement("code");
+        code.textContent = match[2];
+        root.append(code);
+      }
+      last = pattern.lastIndex;
+    }
+    if (last < text.length) root.append(text.slice(last));
+  }
+
+  function renderUpdateNotes(notes) {
+    const root = byId("update-notes");
+    root.textContent = "";
+    let wrote = false;
+    for (const raw of String(notes || "").replace(/\r\n?/g, "\n").split("\n")) {
+      const line = raw.trim();
+      if (!line || /^```/.test(line)) continue;
+      const heading = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+      const bullet = /^[-*+]\s+(.+)$/.exec(line);
+      const block = document.createElement("div");
+      if (heading) {
+        block.className = "update-notes-heading";
+        appendUpdateInline(block, heading[1]);
+      } else if (bullet) {
+        block.className = "update-notes-item";
+        block.append("• ");
+        appendUpdateInline(block, bullet[1]);
+      } else {
+        block.className = "update-notes-line";
+        appendUpdateInline(block, line);
+      }
+      root.append(block);
+      wrote = true;
+    }
+    if (!wrote) root.textContent = "这个版本没有附带额外更新说明，可打开发布页查看。";
+  }
+
+  function renderUpdate() {
+    const current = update.current_version || "dev";
+    const latest = update.latest_version || "";
+    const available = !updateBusy && update.status === "available" && Boolean(update.available);
+    byId("footer-version").textContent = `课藏 ${current === "dev" ? "开发版" : "v" + current.replace(/^v/i, "")}`;
+    const checkButton = byId("update-check-button");
+    checkButton.disabled = updateBusy;
+    checkButton.textContent = updateBusy ? "正在检查更新…" : update.status === "error" ? "检查更新（上次失败）" : "检查更新";
+    checkButton.setAttribute("aria-busy", updateBusy ? "true" : "false");
+
+    const banner = byId("update-banner");
+    banner.hidden = !available;
+    if (available) {
+      byId("update-banner-title").textContent = `发现新版本 ${latest}`;
+      byId("update-banner-text").textContent = `当前 ${current}${update.stale ? "；本次刷新失败，沿用上次检查结果" : ""}。可查看更新说明并下载本机版本。`;
+    }
+
+    const dialog = byId("update-dialog");
+    if (!dialog) return;
+    byId("update-title").textContent = available ? "发现新版本" : "版本更新";
+    let summary = "尚未检查更新。";
+    if (updateBusy) summary = "正在向 GitHub 查询最新正式版…不会上传课藏凭据、登录状态、下载记录或教材数据。";
+    else if (update.status === "available") summary = `课藏 ${current} 可以升级到 ${latest}。这里只提供更新提示与下载入口，不会自动替换或执行任何文件。${update.stale ? "本次刷新失败，以下沿用上次成功检查的结果。" : ""}`;
+    else if (update.status === "current") summary = `已是最新版本（${latest || current}）。更新检查不会上传课藏凭据、登录状态或本地教材数据。`;
+    else if (update.status === "development") summary = update.message || "当前是开发版或版本号无法识别，无法自动判断更新；可查看最新正式版。";
+    else if (update.status === "disabled") summary = update.message || "此构建关闭了更新检查。";
+    else if (update.status === "error") summary = `${update.message || "暂时无法检查更新。"}这不影响教材目录、扫码登录与下载。`;
+    byId("update-summary").textContent = summary;
+    byId("update-available").hidden = !available;
+
+    const download = byId("update-download");
+    const release = byId("update-release");
+    const checksum = byId("update-checksum");
+    const retry = byId("update-retry");
+    if (available) {
+      byId("update-current").textContent = `当前 ${current}`;
+      byId("update-latest").textContent = `最新 ${latest}`;
+      renderUpdateNotes(update.release_notes);
+      const metaParts = [];
+      if (update.published_at) metaParts.push(`发布时间：${formatDateTime(update.published_at)}`);
+      if (update.checked_at) metaParts.push(`检查时间：${formatDateTime(update.checked_at)}`);
+      byId("update-meta").textContent = metaParts.join(" · ");
+      byId("update-meta").hidden = metaParts.length === 0;
+    } else {
+      byId("update-notes").textContent = "";
+      byId("update-meta").textContent = "";
+      byId("update-meta").hidden = true;
+    }
+    if (available) setUpdateLink(download, update.download_url, "下载本机版本");
+    else { download.hidden = true; download.removeAttribute("href"); }
+    if (!updateBusy && ["available", "current", "development"].includes(update.status)) setUpdateLink(release, update.release_url, "打开发布页");
+    else { release.hidden = true; release.removeAttribute("href"); }
+    if (available) setUpdateLink(checksum, update.checksum_url, "校验文件");
+    else { checksum.hidden = true; checksum.removeAttribute("href"); }
+
+    const integrity = byId("update-integrity");
+    integrity.textContent = "";
+    if (available) {
+      const digest = /^[a-f0-9]{64}$/i.test(update.asset_sha256 || "") ? update.asset_sha256 : "";
+      if (digest || update.checksum_url) {
+        integrity.append("发布资产 SHA-256：");
+        if (digest) {
+          const code = document.createElement("code");
+          code.textContent = digest;
+          integrity.append(code);
+        }
+        integrity.append(digest && update.checksum_url ? "；另附 SHA256SUMS.txt 供核对。" : digest ? "。下载后请用系统工具核对压缩包。" : "此版本在发布页提供 SHA256SUMS.txt，下载后可核对压缩包。");
+        integrity.hidden = false;
+      } else {
+        integrity.textContent = "此版本没有提供发布资产指纹；请只从项目 GitHub 发布页下载，并自行确认文件来源。";
+        integrity.hidden = false;
+      }
+    } else {
+      integrity.hidden = true;
+    }
+
+    const guidance = byId("update-guidance");
+    guidance.textContent = "";
+    if (available) {
+      guidance.hidden = false;
+      if (update.download_url) {
+        const title = document.createElement("strong");
+        title.textContent = "下载后如何更新：";
+        guidance.append(title, `退出正在运行的课藏，下载并核对压缩包；解压后保留旧程序同目录的隐藏凭据和目录缓存文件，用新程序替换旧程序。若新程序放在新目录，请把旧目录的文件一起移过去。登录态与设置会保留；课迹目录和内置快照由新版本自带。`);
+      } else {
+        guidance.textContent = "这个 Release 没有提供当前平台（系统与架构）的下载资产。请打开项目发布页查看支持的平台与安装方式；不要从来源不明的地址下载同名文件。";
+      }
+    } else if (update.status === "development" && update.release_url) {
+      guidance.hidden = false;
+      guidance.textContent = "源码构建不会自动判断版本新旧。正式用户请从项目 GitHub 发布页下载对应平台的程序；不要用来源不明的文件替换当前程序。";
+    } else {
+      guidance.hidden = true;
+    }
+    retry.hidden = updateBusy || update.status === "disabled" || update.status === "unchecked";
+    retry.disabled = updateBusy;
+  }
+
+  function openUpdateDialog() {
+    renderUpdate();
+    const dialog = byId("update-dialog");
+    if (typeof dialog.showModal === "function") {
+      if (!dialog.open) dialog.showModal();
+    }
+  }
+
+  async function refreshUpdate(force, options = {}) {
+    if (options.openDialog) openUpdateDialog();
+    if (updateBusy) return;
+    if (force && update.status === "disabled") return;
+    updateBusy = true;
+    renderUpdate();
+    try {
+      const response = await fetch(force ? "/api/update/check" : "/api/update/status", {
+        method: force ? "POST" : "GET",
+        cache: "no-store",
+        headers: force ? { "Content-Type": "application/json", Accept: "application/json" } : { Accept: "application/json" },
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      if (!data || typeof data !== "object") throw new Error("invalid update response");
+      update = data;
+    } catch (_) {
+      update = { ...update, status: "error", available: false, stale: false, message: "无法连接本地服务检查更新，请稍后重试。" };
+      if (options.openDialog) showToast("暂时无法检查更新；教材目录、登录与下载不受影响。");
+    } finally {
+      updateBusy = false;
+      renderUpdate();
+    }
+  }
+
   async function logout() {
     if (logoutBusy) return;
     logoutBusy = true;
@@ -1125,6 +1318,15 @@
       }
     });
 
+    byId("update-banner-button").addEventListener("click", openUpdateDialog);
+    byId("update-check-button").addEventListener("click", () => refreshUpdate(true, { openDialog: true }));
+    byId("update-retry").addEventListener("click", () => refreshUpdate(true, { openDialog: false }));
+    byId("update-close").addEventListener("click", () => byId("update-dialog").close());
+    byId("update-close-button").addEventListener("click", () => byId("update-dialog").close());
+    byId("update-dialog").addEventListener("click", (event) => {
+      if (event.target === byId("update-dialog")) byId("update-dialog").close();
+    });
+
     byId("result-close").addEventListener("click", () => byId("result-dialog").close());
     byId("result-ok").addEventListener("click", () => byId("result-dialog").close());
     byId("result-dialog").addEventListener("click", (event) => {
@@ -1179,6 +1381,7 @@
     updateBatchBar();
     loadCatalog();
     refreshAuth();
+    refreshUpdate(false);
   }
 
   if (document.readyState === "loading") {

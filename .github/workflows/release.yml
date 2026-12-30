@@ -112,12 +112,14 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
           CATALOG_URL: https://${{ github.repository_owner }}.github.io/keji-textbook-index/data/catalog.bundle.json
+          UPDATE_URL: https://api.github.com/repos/${{ github.repository }}/releases/latest
+          UPDATE_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           name="kecang-${GOOS}-${GOARCH}"
           mkdir -p "dist/${name}"
           go build -trimpath \
-            -ldflags "-s -w -X main.defaultCatalogURL=${CATALOG_URL}" \
+            -ldflags "-s -w -X main.version=${GITHUB_REF_NAME} -X main.defaultCatalogURL=${CATALOG_URL} -X main.defaultUpdateURL=${UPDATE_URL} -X main.defaultUpdateRepository=${UPDATE_REPOSITORY}" \
             -o "dist/${name}/kecang${{ matrix.ext }}" ./local-app
           if [ "${{ matrix.archive }}" = "zip" ]; then
             (cd "dist/${name}" && zip -q "../${name}.zip" "kecang${{ matrix.ext }}")
@@ -150,5 +152,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          (cd artifacts && sha256sum kecang-* > SHA256SUMS.txt)
           files=$(find artifacts -type f | sort)
           gh release create "$GITHUB_REF_NAME" $files --generate-notes --title "课藏 $GITHUB_REF_NAME"

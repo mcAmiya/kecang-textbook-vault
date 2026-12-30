@@ -50,6 +50,8 @@ go build -trimpath -ldflags="-s -w \
 | `-out` | `~/Downloads/kecang` | PDF 下载目录，只在真正开始下载时创建 |
 | `-addr` | `127.0.0.1:8765` | 仅允许回环地址；拒绝监听公网网卡 |
 | `-no-open` | `false` | 只启动服务，不自动打开浏览器 |
+| `-update-url` | 官方 Release API | 仅检查 GitHub 正式版本；默认查询 `mcAmiya/kecang-textbook-vault` 的最新 Release，可通过 `KECANG_UPDATE_URL` 或本参数覆盖，设为 `off` 可关闭 |
+| `-update-repository` | `mcAmiya/kecang-textbook-vault` | 发布页与下载链接所属的 GitHub 仓库（`owner/repo`），Release 构建时注入为当前仓库 |
 
 ## 登录凭据怎么保存
 
@@ -83,6 +85,35 @@ go build -trimpath -ldflags="-s -w \
 相关实现与回归测试见 `internal/smartedu/session.go`、`internal/smartedu/session_test.go`、`local-app/internal/localapp/session.go`、`local-app/internal/localapp/session_test.go`；前端在 `/api/auth/status` 返回 `reauth_required` 时自动打开重新扫码提示。
 
 登录状态只用于两件事：向官方 UC 接口验证登录并取头像；向官方 PDF 地址发起带签名的取回请求。**课藏不会调用官方目录、详情、标签树或历史对象探测接口**——这些元数据全部来自课迹。
+
+## 版本更新提醒
+
+从 **v0.1.2** 起，课藏启动时会自动检查 GitHub 上本项目的正式 Release，并在后台更新页脚与顶部提示，不阻塞课迹目录加载、扫码登录或教材下载。v0.1.1 及更早版本没有更新检查逻辑，无法向它们推送提醒，需要手动下载一次 v0.1.2；之后每个正式版都会自动发现再下一版。
+
+- **只在有更新时出现横幅**：把当前版本与 GitHub 最新非草稿、非预发布 Release 的语义化版本比较，只有官方 Release 版本更高才显示「发现新版本」。当前版本始终显示在页脚版本按钮中；点击页脚「检查更新」会强制重新向 GitHub 查询，即使结果是最新版也会打开版本详情。
+- **详情里有什么**：顶部横幅和弹窗会给出当前版本 → 最新版本、发布时间、本次检查时间、Release 更新说明、**当前操作系统与架构对应的 GitHub Release 下载入口**、官方 Release 页面、该资产在 GitHub 返回的 SHA-256 摘要（如果 GitHub 提供），以及同一 Release 中的 `SHA256SUMS.txt` 校验文件链接。缺失本机平台资产时不会给下载按钮，只给发布页并说明原因。
+- **只提醒，不自己换程序**：课藏不会在后台自动下载、解压、替换正在运行的可执行文件，也不会执行 Release 里的任何内容。下载和升级由你确认后手动完成；这样不会破坏程序文件、触发杀软误报或因半途断电留下坏二进制。
+- **检查失败不影响使用**：自动检查失败时不会显示新版本横幅、不会展示不可信下载入口，也不影响目录、登录和下载；页脚仍可点击重试。成功结果在本次运行内缓存 6 小时以减少 GitHub API 请求，手动检查不受缓存限制；刷新失败时保留上次成功结果并标记“本次刷新失败，沿用上次检查结果”，新启动一次程序会重新检查。没有写入磁盘的更新状态，也没有“已跳过版本”之类的本地判定。
+- **网络与凭据边界**：检查是一个只读的公开 HTTPS 请求，只访问 GitHub Releases API（默认 `https://api.github.com/repos/mcAmiya/kecang-textbook-vault/releases/latest`），使用课藏自身 User-Agent，不携带官方 App 的登录令牌、`Authorization`、Cookie、`X-ND-AUTH`、账号资料或任何教材数据；响应只按纯文本展示，Release 说明不会作为 HTML/脚本执行。Release 之外的其他仓库或第三方镜像不会被请求；下载链接后端只接受 `https://github.com/<本项目>/releases/download/<当前 tag>/<本机平台资产名>`，并且总是用新窗口、`noopener noreferrer` 打开官方 GitHub 链接，由浏览器直接下载。
+- **关闭检查**（例如内网/离线环境或调试）：`./dist/kecang -update-url off`，或在启动前设 `KECANG_UPDATE_URL=off`；源码构建默认版本显示 `dev`，默认也会检查官方 Release，但 `dev` 永远不会被提示成需要升级到正式版，需要完全静默时同样使用 `off`。
+
+### 手动升级步骤
+
+1. 点顶部「查看更新」或页脚「检查更新」，核对版本和更新说明，下载**你当前平台**的压缩包；如果页面提供了 SHA-256 或 `SHA256SUMS.txt`，解压前先核对压缩包：
+
+   ```bash
+   # macOS / Linux，macOS 如没有 sha256sum 可用 shasum -a 256
+   sha256sum kecang-<系统>-<架构>.tar.gz
+   # 或下载同 Release 的 SHA256SUMS.txt 后
+   sha256sum -c SHA256SUMS.txt --ignore-missing
+   ```
+
+   Windows 可用 PowerShell `Get-FileHash .\kecang-windows-amd64.zip -Algorithm SHA256`，再与页面展示的摘要或 `SHA256SUMS.txt` 对照。
+2. 完全退出正在运行的课藏（关闭终端里的进程或窗口）。
+3. 解压新版本，用新的可执行文件替换旧程序。**保留程序同目录下隐藏的 `.token.json` 和 `.catalog.json`**：它们分别保存加密的官方登录凭据与已验签的课迹目录缓存，解密密钥单独在操作系统钥匙串里。替换后首次启动会自动从新课迹快照/缓存开始，并再次联网检查目录更新。
+4. 如果你把新程序放在另一个目录，请把旧目录中的 `.token.json` 与 `.catalog.json` 一起移过去；否则新目录需要重新扫码并重新获取目录。不要删除系统钥匙串中的 `credentials-key-v1` / `catalog-key-v1`，也不要直接搬移明文凭据。
+
+Release 构建会在编译时注入发布标签（例如 `v0.1.2`）、默认课迹地址、官方 GitHub Release API 和当前仓库名；正式 Release 同时附带六个平台的压缩包与 `SHA256SUMS.txt`，工作流失败时不会创建不完整发布。
 
 ## 目录来源、签名与防篡改
 
@@ -148,7 +179,7 @@ internal/smartedu/               官方扫码登录、UC 头像验证、按需�
 
 ## 验证
 
-`go test ./... -count=1` 覆盖：签名包验签、篡改签名/字段/未知密钥拒绝、首次获取、加密无明文、`0600` 权限、每次启动 ETag 条件请求与 `304`、签名更新、离线回退、签名回滚与同时间冲突拒绝、缓存密文/哈希/签名篡改拒绝、内置快照离线首跑、升级后的内置版本优先、首次无缓存/无钥匙串报错，以及凭据加密、扫码登录与字段解密、官方账号头像与敏感字段丢弃、公开/历史版本下载、预检与错误提示、下载不覆盖与页面 API。前端在桌面和手机宽度用真实浏览器验证过筛选、勾选、下载前预检、已选清单、扫码二维码与三种主题。
+`go test ./... -count=1` 覆盖：签名包验签、篡改签名/字段/未知密钥拒绝、首次获取、加密无明文、`0600` 权限、每次启动 ETag 条件请求与 `304`、签名更新、离线回退、签名回滚与同时间冲突拒绝、缓存密文/哈希/签名篡改拒绝、内置快照离线首跑、升级后的内置版本优先、首次无缓存/无钥匙串报错，以及凭据加密、扫码登录与字段解密、官方账号头像与敏感字段丢弃、公开/历史版本下载、预检与错误提示、下载不覆盖与页面 API。更新提醒测试覆盖版本比较、只提示正式新版、官方仓库下载链接校验、缺本机资产/预发布/草稿/限流/坏响应/超时/超大响应、失败保留旧结果并标明 stale、手动绕过缓存、关闭检查及接口安全头。前端在桌面和手机宽度用真实浏览器验证过筛选、勾选、下载前预检、已选清单、扫码二维码与三种主题，以及更新横幅/详情/current/失败/旧结果/手机浅色深色渲染。
 
 ## 边界与版权
 
