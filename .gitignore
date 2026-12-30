@@ -1,0 +1,6 @@
+.DS_Store
+.sync/
+.textbook-sync-*
+/textbook-sync
+/textbook-app
+/site/

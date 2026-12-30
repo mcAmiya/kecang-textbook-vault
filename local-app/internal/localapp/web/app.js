@@ -1,0 +1,982 @@
+(() => {
+  "use strict";
+
+  const PAGE_SIZE = 12;
+  const byId = (id) => document.getElementById(id);
+  const esc = (value) => String(value == null ? "" : value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+  const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
+
+  let catalog = { books: [], taxonomy: {} };
+  let books = [];
+  let taxonomy = {};
+  let searchBlobs = new Map();
+  const state = {
+    stage: "",
+    subject: "all",
+    edition: "all",
+    query: "",
+    activeOnly: true,
+    sort: "official",
+    limit: PAGE_SIZE,
+  };
+  const selected = new Map();
+  let auth = { logged_in: false, login: { status: "idle", message: "" } };
+  let authEpoch = 0;
+  let pollTimer = 0;
+  let loginBusy = false;
+  let logoutBusy = false;
+  let downloadBusy = false;
+  let batchFeedback = "";
+  let toastTimer = 0;
+
+  function safeHttpUrl(value) {
+    try {
+      const url = new URL(value);
+      return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function parseDate(value) {
+    if (!value) return null;
+    const normalized = String(value).trim().replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
+    const date = new Date(normalized);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+
+  function dateParts(value, withTime) {
+    const date = parseDate(value);
+    if (!date) return null;
+    const options = { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" };
+    if (withTime) {
+      options.hour = "2-digit";
+      options.minute = "2-digit";
+      options.hour12 = false;
+    }
+    return new Intl.DateTimeFormat("zh-CN", options).formatToParts(date).reduce((acc, part) => {
+      acc[part.type] = part.value;
+      return acc;
+    }, {});
+  }
+
+  function formatDate(value) {
+    if (!value) return "未标注";
+    const p = dateParts(value, false);
+    return p ? `${p.year}.${p.month}.${p.day}` : String(value);
+  }
+
+  function formatDateTime(value) {
+    if (!value) return "未标注";
+    const p = dateParts(value, true);
+    return p ? `${p.year}.${p.month}.${p.day} ${p.hour}:${p.minute}` : String(value);
+  }
+
+  function formatSize(bytes) {
+    const value = Number(bytes) || 0;
+    if (value <= 0) return "大小未知";
+    const units = ["B", "KB", "MB", "GB"];
+    let size = value;
+    let index = 0;
+    while (size >= 1024 && index < units.length - 1) {
+      size /= 1024;
+      index += 1;
+    }
+    return `${size >= 100 ? size.toFixed(0) : size >= 10 ? size.toFixed(1) : size.toFixed(2)} ${units[index]}`;
+  }
+
+  function shortMD5(value) {
+    const clean = String(value || "");
+    if (!clean) return "";
+    return clean.length > 16 ? `${clean.slice(0, 8)}…${clean.slice(-6)}` : clean;
+  }
+
+  function showToast(message) {
+    const toast = byId("toast");
+    toast.textContent = message;
+    toast.hidden = false;
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => { toast.hidden = true; }, 3200);
+  }
+
+  function officialPageURL(id) {
+    return `https://basic.smartedu.cn/tchMaterial/detail?contentType=assets_document&contentId=${encodeURIComponent(id)}&catalogType=tchMaterial&subCatalog=tchMaterial`;
+  }
+
+  function optionKey(bookId, version) {
+    return `${bookId}\u0000${version}`;
+  }
+
+  function findBook(id) {
+    return books.find((book) => book.id === id);
+  }
+
+  function findOption(book, version) {
+    return (book.options || []).find((option) => option.key === version);
+  }
+
+  /* ---------- filters and classification ---------- */
+
+  function availableStages() {
+    const present = new Set(books.filter((book) => !state.activeOnly || book.active).map((book) => book.stage).filter(Boolean));
+    const order = (taxonomy.stages || []).filter((stage) => present.has(stage));
+    const extras = [...present].filter((stage) => !order.includes(stage)).sort(collator.compare);
+    return [...order, ...extras];
+  }
+
+  function stageCount(stage) {
+    return books.filter((book) => book.stage === stage && (!state.activeOnly || book.active)).length;
+  }
+
+  function valuesInStage(stage, field) {
+    const values = new Set();
+    for (const book of books) {
+      if (book.stage !== stage) continue;
+      if (state.activeOnly && !book.active) continue;
+      if (book[field]) values.add(book[field]);
+    }
+    return values;
+  }
+
+  function orderedValues(stage, field) {
+    const key = field === "subject" ? "stage_subjects" : "stage_editions";
+    const present = valuesInStage(stage, field);
+    const order = (taxonomy[key] && taxonomy[key][stage]) || [];
+    const ordered = order.filter((value) => present.has(value));
+    const extras = [...present].filter((value) => !ordered.includes(value)).sort(collator.compare);
+    return [...ordered, ...extras];
+  }
+
+  function subjectCount(stage, subject) {
+    return books.filter((book) => {
+      if (book.stage !== stage || book.subject !== subject) return false;
+      return !state.activeOnly || book.active;
+    }).length;
+  }
+
+  function ensureStage() {
+    const stages = availableStages();
+    if (!stages.length) {
+      state.stage = "";
+      return;
+    }
+    if (!state.stage || !stages.includes(state.stage)) {
+      state.stage = stages[0];
+      state.subject = "all";
+      state.edition = "all";
+    }
+  }
+
+  function validateSelection() {
+    ensureStage();
+    if (!state.stage) {
+      state.subject = "all";
+      state.edition = "all";
+      return;
+    }
+    if (state.subject !== "all" && !orderedValues(state.stage, "subject").includes(state.subject)) {
+      state.subject = "all";
+      state.edition = "all";
+    }
+    if (state.edition !== "all" && !orderedValues(state.stage, "edition").includes(state.edition)) {
+      state.edition = "all";
+    }
+  }
+
+  function initFilters() {
+    ensureStage();
+    if (!state.stage || state.subject !== "all" || state.edition !== "all") return;
+    const firstSubject = orderedValues(state.stage, "subject").find((subject) => subject !== "未标注");
+    if (!firstSubject) return;
+    state.subject = firstSubject;
+    const firstEdition = orderedValues(state.stage, "edition").find((edition) => edition !== "未标注" && books.some((book) => book.stage === state.stage && book.subject === state.subject && book.edition === edition && (!state.activeOnly || book.active)));
+    if (firstEdition) state.edition = firstEdition;
+  }
+
+  function selectedFilterLabel() {
+    return [state.stage || "全部学段", state.subject === "all" ? "全部学科" : valueLabel("subject", state.subject), state.edition === "all" ? "全部版本" : valueLabel("edition", state.edition)].join(" · ");
+  }
+
+  function clearSearch() {
+    state.query = "";
+    byId("search-input").value = "";
+  }
+
+  function valueLabel(field, value) {
+    if (value !== "未标注") return value;
+    return field === "subject" ? "学科未标注" : "版本未标注";
+  }
+
+  function compareOfficial(a, b) {
+    const stages = taxonomy.stages || [];
+    const stageRank = (stage) => { const index = stages.indexOf(stage); return index === -1 ? 999 : index; };
+    if (stageRank(a.stage) !== stageRank(b.stage)) return stageRank(a.stage) - stageRank(b.stage);
+    const rank = (stage, key, value) => {
+      const list = (taxonomy[key] && taxonomy[key][stage]) || [];
+      const index = list.indexOf(value);
+      return index === -1 ? 9999 : index;
+    };
+    const subjectRank = rank(a.stage, "stage_subjects", a.subject) - rank(b.stage, "stage_subjects", b.subject);
+    if (subjectRank !== 0) return subjectRank;
+    const editionRank = rank(a.stage, "stage_editions", a.edition) - rank(b.stage, "stage_editions", b.edition);
+    if (editionRank !== 0) return editionRank;
+    return collator.compare(a.title, b.title);
+  }
+
+  function filteredBooks() {
+    const terms = state.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    let result = books.filter((book) => {
+      if (state.activeOnly && !book.active) return false;
+      if (terms.length) {
+        const blob = searchBlobs.get(book.id) || "";
+        return terms.every((term) => blob.includes(term));
+      }
+      if (book.stage !== state.stage) return false;
+      if (state.subject !== "all" && book.subject !== state.subject) return false;
+      if (state.edition !== "all" && book.edition !== state.edition) return false;
+      return true;
+    });
+    if (state.sort === "title") {
+      result = result.slice().sort((a, b) => collator.compare(a.title, b.title));
+    } else if (state.sort === "updated") {
+      result = result.slice().sort((a, b) => (parseDate(b.upstream_updated_at)?.getTime() || 0) - (parseDate(a.upstream_updated_at)?.getTime() || 0) || collator.compare(a.title, b.title));
+    } else {
+      result = result.slice().sort(compareOfficial);
+    }
+    return result;
+  }
+
+  /* ---------- selection ---------- */
+
+  function bookSelected(bookId) {
+    for (const item of selected.values()) {
+      if (item.bookId === bookId) return true;
+    }
+    return false;
+  }
+
+  function needsAuthCount() {
+    let count = 0;
+    for (const item of selected.values()) {
+      if (!item.public) count += 1;
+    }
+    return count;
+  }
+
+  function clearSelection() {
+    selected.clear();
+    batchFeedback = "";
+    renderBooks();
+    updateBatchBar();
+  }
+
+  function updateBatchBar() {
+    const count = selected.size;
+    const bar = byId("batch-bar");
+    if (!bar) return;
+    bar.hidden = count === 0;
+    byId("selection-summary").textContent = `已选 ${count} 项`;
+    byId("clear-selection").hidden = count === 0;
+    byId("batch-count").textContent = `已选择 ${count} 项`;
+    const need = needsAuthCount();
+    let note = "";
+    if (need > 0) {
+      if (auth.logged_in) note = `其中 ${need} 项需要登录，取回前会再次校验官方登录状态。`;
+      else if (auth.check_failed) note = `其中 ${need} 项需要登录，但暂时无法验证登录状态。`;
+      else note = `其中 ${need} 项需要登录，取回前请先登录官方账号。`;
+    } else if (count > 0) {
+      note = "全部为公开版本，可直接从官方地址取回。";
+    }
+    byId("batch-note").textContent = batchFeedback || note;
+    const button = byId("batch-download");
+    button.disabled = downloadBusy || count === 0;
+    button.textContent = downloadBusy ? "正在取回…" : `取回所选（${count}）`;
+  }
+
+  /* ---------- catalog rendering ---------- */
+
+  function renderStats() {
+    const activeBooks = books.filter((book) => book.active);
+    let options = 0;
+    let publicOptions = 0;
+    for (const book of activeBooks) {
+      for (const option of book.options || []) {
+        options += 1;
+        if (option.public) publicOptions += 1;
+      }
+    }
+    byId("stat-books").textContent = activeBooks.length.toLocaleString("zh-CN");
+    byId("stat-options").textContent = options.toLocaleString("zh-CN");
+    byId("stat-public").textContent = publicOptions.toLocaleString("zh-CN");
+    byId("stat-auth").textContent = (options - publicOptions).toLocaleString("zh-CN");
+    byId("footer-sync").textContent = `目录快照 ${formatDateTime(catalog.generated_at)}`;
+  }
+
+  function renderStages() {
+    ensureStage();
+    const root = byId("stage-list");
+    root.innerHTML = availableStages().map((stage) => `<button class="stage-button" type="button" role="tab" data-stage="${esc(stage)}" aria-selected="${stage === state.stage}"><span>${esc(stage)}</span><small>${stageCount(stage).toLocaleString("zh-CN")}</small></button>`).join("");
+    const activeButton = root.querySelector('[aria-selected="true"]');
+    if (activeButton) root.scrollLeft = Math.max(0, activeButton.offsetLeft - (root.clientWidth - activeButton.offsetWidth) / 2);
+  }
+
+  function renderFacets() {
+    const subjectRoot = byId("subject-chips");
+    const editionRoot = byId("edition-chips");
+    if (!state.stage) {
+      subjectRoot.innerHTML = "";
+      editionRoot.innerHTML = "";
+      byId("subject-count").textContent = "";
+      byId("edition-count").textContent = "";
+      return;
+    }
+    const subjectTotal = books.filter((book) => book.stage === state.stage && (!state.activeOnly || book.active)).length;
+    const subjects = orderedValues(state.stage, "subject");
+    const subjectOptions = [`<button class="chip" type="button" data-subject="all" aria-pressed="${state.subject === "all"}">全部学科<small>${subjectTotal.toLocaleString("zh-CN")}</small></button>`];
+    for (const subject of subjects) {
+      subjectOptions.push(`<button class="chip" type="button" data-subject="${esc(subject)}" aria-pressed="${state.subject === subject}">${esc(valueLabel("subject", subject))}<small>${subjectCount(state.stage, subject).toLocaleString("zh-CN")}</small></button>`);
+    }
+    subjectRoot.innerHTML = subjectOptions.join("");
+
+    let editions = orderedValues(state.stage, "edition");
+    let editionTotal = 0;
+    for (const book of books) {
+      if (book.stage !== state.stage) continue;
+      if (state.subject !== "all" && book.subject !== state.subject) continue;
+      if (state.activeOnly && !book.active) continue;
+      editionTotal += 1;
+    }
+    if (state.subject !== "all") {
+      const present = new Set(books.filter((book) => {
+        if (book.stage !== state.stage || book.subject !== state.subject) return false;
+        return !state.activeOnly || book.active;
+      }).map((book) => book.edition));
+      const official = (taxonomy.stage_editions && taxonomy.stage_editions[state.stage]) || [];
+      editions = [...official.filter((edition) => present.has(edition)), ...[...present].filter((edition) => !official.includes(edition)).sort(collator.compare)];
+    }
+    const editionOptions = [`<button class="chip" type="button" data-edition="all" aria-pressed="${state.edition === "all"}">全部版本<small>${editionTotal.toLocaleString("zh-CN")}</small></button>`];
+    for (const edition of editions) {
+      const count = books.filter((book) => {
+        if (book.stage !== state.stage || book.edition !== edition) return false;
+        if (state.subject !== "all" && book.subject !== state.subject) return false;
+        return !state.activeOnly || book.active;
+      }).length;
+      editionOptions.push(`<button class="chip" type="button" data-edition="${esc(edition)}" aria-pressed="${state.edition === edition}">${esc(valueLabel("edition", edition))}<small>${count.toLocaleString("zh-CN")}</small></button>`);
+    }
+    editionRoot.innerHTML = editionOptions.join("");
+    byId("subject-count").textContent = `${subjects.length} 项`;
+    byId("edition-count").textContent = `${editions.length} 项`;
+  }
+
+  function buildSearchBlobs() {
+    searchBlobs = new Map(books.map((book) => [book.id, [book.title, book.publisher, book.isbn, book.stage, book.grade, book.subject, book.edition, book.volume, book.id].join(" ").toLowerCase()]));
+  }
+
+  function optionHTML(book, option) {
+    const key = optionKey(book.id, option.key);
+    const isSelected = selected.has(key);
+    const isPublic = Boolean(option.public);
+    const meta = [formatSize(option.upstream_size)];
+    if (option.upstream_md5) meta.push(`MD5 ${shortMD5(option.upstream_md5)}`);
+    const when = option.upstream_updated_at || option.first_seen_at;
+    if (when) meta.push(formatDate(when));
+    return `<label class="option-item${isSelected ? " is-selected" : ""}" title="${esc(option.file_name || "")}">
+      <input type="checkbox" data-option data-book-id="${esc(book.id)}" data-version="${esc(option.key)}" aria-label="选择《${esc(book.title)}》${esc(option.label)}"${isSelected ? " checked" : ""}>
+      <span class="option-check" aria-hidden="true"></span>
+      <span class="option-body">
+        <span class="option-head"><strong>${esc(option.label)}</strong><em class="option-badge ${isPublic ? "public" : "private"}">${isPublic ? "可直取" : "需登录"}</em></span>
+        <span class="option-meta">${esc(meta.join(" · "))}</span>
+      </span>
+    </label>`;
+  }
+
+  function rowHTML(book) {
+    const cover = safeHttpUrl(book.cover_url);
+    const pieces = [book.grade, book.volume].filter((value) => value && value !== "未标注");
+    const options = (book.options || []).map((option) => optionHTML(book, option)).join("");
+    const optionCount = (book.options || []).length;
+    return `<article class="book-row local-row${bookSelected(book.id) ? " selected" : ""}" data-id="${esc(book.id)}">
+      <div class="book-cover${cover ? "" : " no-cover"}">
+        ${cover ? `<img src="${esc(cover)}" alt="${esc(book.title)} 封面" loading="lazy" referrerpolicy="no-referrer">` : ""}
+        <span class="cover-fallback"><span>${esc(book.subject === "未标注" ? "教材" : book.subject)}</span><small>电子教材</small></span>
+      </div>
+      <div class="book-info">
+        <button class="book-title" type="button" data-open-book="${esc(book.id)}">${esc(book.title)}</button>
+        <div class="book-tags">
+          ${pieces.length ? `<span>${esc(pieces.join(" · "))}</span>` : ""}
+          ${!book.active ? `<span class="pending">已下架</span>` : ""}
+        </div>
+        <div class="book-meta">
+          ${book.publisher && book.publisher !== "未标注" ? `<span>${esc(book.publisher)}</span>` : ""}
+          ${book.isbn ? `<span>ISBN ${esc(book.isbn)}</span>` : ""}
+          <span class="version-pill">${optionCount} 个版本</span>
+        </div>
+        <div class="book-links">
+          <a class="row-link" href="${esc(officialPageURL(book.id))}" target="_blank" rel="noopener">官方页面 ↗</a>
+          <button class="row-detail" type="button" data-open-book="${esc(book.id)}">版本详情 →</button>
+        </div>
+      </div>
+      <div class="option-list" role="group" aria-label="选择《${esc(book.title)}》的版本">${options || `<p class="version-note">暂无可选版本。</p>`}</div>
+    </article>`;
+  }
+
+  function renderBooks() {
+    ensureStage();
+    const list = byId("book-list");
+    const empty = byId("empty-state");
+    const loadWrap = byId("load-more-wrap");
+    if (!books.length) {
+      byId("result-heading").textContent = "目录还是空的";
+      byId("result-summary").textContent = "请先运行一次元数据同步和补录。";
+      list.innerHTML = "";
+      empty.hidden = false;
+      byId("empty-title").textContent = "还没有教材";
+      byId("empty-text").textContent = "同步官方元数据后，这里会显示教材目录。";
+      loadWrap.hidden = true;
+      updateBatchBar();
+      return;
+    }
+    const result = filteredBooks();
+    const query = state.query.trim();
+    const shown = Math.min(state.limit, result.length);
+    byId("result-heading").textContent = query ? `全库搜索：“${query}”` : selectedFilterLabel();
+    byId("result-summary").textContent = result.length
+      ? `共 ${result.length.toLocaleString("zh-CN")} 本教材，当前显示 ${shown.toLocaleString("zh-CN")} 本${query ? " · 搜索覆盖全部学段" : ""}${state.activeOnly ? "" : " · 含已下架"}`
+      : "当前筛选下没有匹配的教材";
+    list.innerHTML = result.slice(0, shown).map(rowHTML).join("");
+    empty.hidden = result.length !== 0;
+    if (!result.length) {
+      byId("empty-title").textContent = "没有找到这本书";
+      byId("empty-text").textContent = "试试减少关键词，或重选学段、学科与版本。";
+    }
+    loadWrap.hidden = result.length <= shown;
+    updateBatchBar();
+  }
+
+  function versionDetailHTML(option) {
+    const stateClass = option.public ? "current" : "";
+    const publicText = option.public ? "可直取" : "需登录";
+    const when = option.kind === "history" ? `对象时间 ${formatDateTime(option.upstream_updated_at)}` : `官方更新时间 ${formatDateTime(option.upstream_updated_at)}`;
+    return `<div class="version-item ${stateClass}">
+      <div>
+        <p class="version-name"><mark>${publicText}</mark>${esc(option.label)}</p>
+        <p class="version-id">${esc(option.file_name || "文件名未知")}</p>
+        <p class="version-id">${esc(formatSize(option.upstream_size))} · MD5 ${esc(option.upstream_md5 || "未提供")} · ${esc(when)} · ${option.origin === "backfill" ? "历史补录" : option.kind === "history" ? "同步发现" : "官方当前版本"}</p>
+      </div>
+      <div class="version-actions"><span>${option.kind === "history" ? "历史快照" : "当前快照"}</span></div>
+    </div>`;
+  }
+
+  function detailHTML(book) {
+    const cover = safeHttpUrl(book.cover_url);
+    const current = (book.options || []).find((option) => option.key === "current");
+    const field = (label, value, wide = false) => `<div class="detail-field${wide ? " wide" : ""}"><dt>${esc(label)}</dt><dd>${esc(value || "未标注")}</dd></div>`;
+    const fields = [
+      field("学段", book.stage), field("年级", book.grade),
+      field("学科", book.subject), field("版本", book.edition),
+      field("册次", book.volume), field("出版社", book.publisher),
+      field("ISBN", book.isbn), field("官方资源类型", book.resource_type),
+      field("官方标注大小", book.file_size ? formatSize(book.file_size) : "未标注"), field("官方 MD5（元数据）", book.md5 || "官方未提供"),
+      field("官方更新时间", formatDateTime(book.upstream_updated_at)), field("首次收录", formatDateTime(book.first_seen_at)),
+      field("最近变化", book.last_changed_at ? formatDateTime(book.last_changed_at) : "未标注"), field("版本数量", `${(book.options || []).length} 个可选版本`),
+      field("资源 ID", book.id, true),
+      field("当前官方文件名", current ? current.file_name : "暂无当前版本", true),
+    ].join("");
+    const versions = (book.options || []).map(versionDetailHTML).join("");
+    return `<button class="dialog-close" id="detail-close" type="button" aria-label="关闭版本详情">×</button>
+      <div class="detail-top">
+        <div class="detail-cover${cover ? "" : " no-cover"}">${cover ? `<img src="${esc(cover)}" alt="${esc(book.title)} 封面" referrerpolicy="no-referrer">` : ""}<span class="cover-fallback"><span>${esc(book.subject)}</span><small>电子教材</small></span></div>
+        <div>
+          <span class="detail-badge${book.active ? " active" : ""}">${book.active ? "在架 · 本地取回" : "已下架 · 保留最后元数据"}</span>
+          <h2 id="detail-title">${esc(book.title)}</h2>
+          <p class="detail-path">${esc([book.stage, book.grade, book.subject, book.edition, book.volume].filter(Boolean).join(" · "))}</p>
+        </div>
+      </div>
+      <dl class="detail-grid">${fields}</dl>
+      <div class="detail-actions">
+        <a class="button button-primary" href="${esc(officialPageURL(book.id))}" target="_blank" rel="noopener">打开官方页面 ↗</a>
+        <button class="button button-outline" type="button" data-copy-id="${esc(book.id)}">复制资源 ID</button>
+      </div>
+      <h3 class="detail-section-title">官方版本 <small>${(book.options || []).length} 个 · 请在目录行中勾选要取回的版本</small></h3>
+      <div class="version-list">${versions || `<p class="version-note">暂无版本记录。</p>`}</div>
+      <p class="version-note">历史版本可能已被官方替换或删除，是否仍能取回以官方返回为准。取回时文件直接从官方地址保存到本机，不经过仓库或第三方。</p>`;
+  }
+
+  function openBook(id) {
+    const book = findBook(id);
+    if (!book) return;
+    byId("detail-content").innerHTML = detailHTML(book);
+    const dialog = byId("detail-dialog");
+    if (typeof dialog.showModal === "function") {
+      if (!dialog.open) dialog.showModal();
+    } else {
+      dialog.setAttribute("open", "");
+    }
+  }
+
+  /* ---------- account and official login ---------- */
+
+  function setAvatarImage(image, fallback, url, guest) {
+    const safe = safeHttpUrl(url);
+    image.onerror = null;
+    image.hidden = true;
+    image.removeAttribute("src");
+    fallback.textContent = guest ? "登" : "用";
+    fallback.hidden = false;
+    if (!safe) return;
+    fallback.hidden = true;
+    image.onerror = () => {
+      image.hidden = true;
+      fallback.textContent = guest ? "登" : "用";
+      fallback.hidden = false;
+    };
+    image.src = safe;
+    image.hidden = false;
+  }
+
+  function scheduleAuthPoll() {
+    window.clearTimeout(pollTimer);
+    pollTimer = 0;
+    const status = auth.login && auth.login.status;
+    if (["starting", "waiting", "scanned"].includes(status)) {
+      pollTimer = window.setTimeout(() => { refreshAuth(); }, 1000);
+    }
+  }
+
+  function renderGuestAuth() {
+    const login = auth.login || { status: "idle", message: "" };
+    const showQR = ["waiting", "scanned"].includes(login.status) && typeof login.qr === "string" && login.qr.startsWith("data:image/png;base64,");
+    const qrBox = byId("qr-box");
+    const qrImage = byId("qr-image");
+    qrBox.hidden = !showQR;
+    if (showQR) qrImage.src = login.qr;
+    else qrImage.removeAttribute("src");
+    byId("login-message").textContent = login.message || "点击下方按钮，获取官方登录二维码。";
+    const warning = byId("auth-warning");
+    warning.hidden = !auth.check_failed;
+    warning.textContent = auth.check_failed ? "暂时无法验证登录状态，可能是网络波动；可以重新检查，或重新扫码登录。历史版本需确认登录后才能取回。" : "";
+    const busy = ["starting", "waiting", "scanned"].includes(login.status);
+    const button = byId("login-button");
+    button.disabled = busy || loginBusy;
+    button.textContent = busy
+      ? (login.status === "scanned" ? "请在官方 App 中确认…" : login.status === "starting" ? "正在获取二维码…" : "等待扫码确认…")
+      : (["error", "expired"].includes(login.status) ? "重新获取登录二维码" : "获取登录二维码");
+    byId("retry-auth").disabled = loginBusy || logoutBusy;
+  }
+
+  function renderAuth() {
+    const logged = Boolean(auth.logged_in && auth.user);
+    const user = auth.user || {};
+    const accountButton = byId("account-button");
+    accountButton.classList.toggle("is-logged-in", logged);
+    byId("account-name").textContent = "登录";
+    byId("account-name").hidden = logged;
+    accountButton.setAttribute("aria-label", logged ? "官方账号已登录，打开账户" : "登录官方账号");
+    const guestIcon = byId("account-guest-icon");
+    const headerAvatar = byId("account-avatar");
+    const headerFallback = byId("account-avatar-fallback");
+    byId("account-user").hidden = !logged;
+    byId("account-guest").hidden = logged;
+    if (logged) {
+      guestIcon.hidden = true;
+      setAvatarImage(headerAvatar, headerFallback, user.avatar_url, false);
+      setAvatarImage(byId("profile-avatar"), byId("profile-avatar-fallback"), user.avatar_url, false);
+      const logoutButton = byId("logout-button");
+      logoutButton.disabled = logoutBusy;
+      logoutButton.textContent = logoutBusy ? "正在退出…" : "退出登录";
+    } else {
+      guestIcon.hidden = false;
+      headerAvatar.hidden = true;
+      headerAvatar.removeAttribute("src");
+      headerFallback.hidden = true;
+      renderGuestAuth();
+    }
+    updateBatchBar();
+    scheduleAuthPoll();
+  }
+
+  async function refreshAuth(options = {}) {
+    const epoch = ++authEpoch;
+    try {
+      const response = await fetch("/api/auth/status", { cache: "no-store", headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      if (epoch !== authEpoch) return null;
+      auth = data && typeof data === "object" ? data : { logged_in: false, login: { status: "idle", message: "" } };
+      renderAuth();
+      return auth;
+    } catch (_) {
+      if (epoch !== authEpoch) return null;
+      if (options.showToast) showToast("无法连接本地服务，未能更新登录状态。");
+      return null;
+    }
+  }
+
+  async function startLogin() {
+    if (loginBusy) return;
+    loginBusy = true;
+    batchFeedback = "";
+    renderAuth();
+    try {
+      const response = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" } });
+      let data = {};
+      try { data = await response.json(); } catch (_) { /* handled below */ }
+      if (response.ok || response.status === 409) {
+        const login = data.login || data;
+        if (login && typeof login === "object" && typeof login.status === "string") {
+          auth = { ...auth, logged_in: false, user: undefined, login };
+        } else {
+          auth = { ...auth, login: { status: "error", message: "官方登录服务返回了无法识别的响应。" } };
+        }
+      } else {
+        auth = { ...auth, login: { status: "error", message: data.error || `无法获取登录二维码（HTTP ${response.status}）` } };
+      }
+    } catch (_) {
+      auth = { ...auth, login: { status: "error", message: "无法连接本地服务，请确认应用仍在运行。" } };
+    } finally {
+      loginBusy = false;
+      renderAuth();
+      updateBatchBar();
+    }
+  }
+
+  async function logout() {
+    if (logoutBusy) return;
+    logoutBusy = true;
+    const warning = byId("account-warning");
+    warning.hidden = true;
+    warning.textContent = "";
+    renderAuth();
+    try {
+      const response = await fetch("/api/logout", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" } });
+      let data = {};
+      try { data = await response.json(); } catch (_) { /* handled below */ }
+      if (!response.ok) throw new Error(data.error || `退出失败（HTTP ${response.status}）`);
+      authEpoch += 1;
+      window.clearTimeout(pollTimer);
+      pollTimer = 0;
+      auth = { logged_in: false, user: undefined, check_failed: false, login: { status: "idle", message: "已退出登录，请重新扫码。" } };
+      showToast("已退出登录，本机凭据已删除。");
+    } catch (error) {
+      warning.textContent = error.message || "退出失败，请稍后重试。";
+      warning.hidden = false;
+    } finally {
+      logoutBusy = false;
+      renderAuth();
+      updateBatchBar();
+    }
+  }
+
+  function openAccountDialog() {
+    renderAuth();
+    const dialog = byId("account-dialog");
+    if (typeof dialog.showModal === "function") {
+      if (!dialog.open) dialog.showModal();
+    } else {
+      dialog.setAttribute("open", "");
+    }
+  }
+
+  /* ---------- download flow ---------- */
+
+  function openResult(data, requestItems) {
+    const results = Array.isArray(data.results) ? data.results : [];
+    const succeeded = results.filter((result) => result.ok).length;
+    const failed = results.length - succeeded;
+    byId("result-dialog-summary").textContent = `成功 ${succeeded} 项，失败 ${failed} 项。下载目录：${data.out_dir || "—"}`;
+    byId("result-list").innerHTML = results.length
+      ? results.map((result, index) => {
+        const item = requestItems[index] || {};
+        const status = result.ok ? "已保存到本机" : "取回失败";
+        const extra = result.ok
+          ? `<p class="result-item-line">保存位置：<strong>${esc(result.path || "")}</strong></p>
+             <p class="result-item-line">大小：${esc(formatSize(result.bytes))} · 来源：${result.authenticated ? "官方登录接口" : "官方公开地址"}</p>
+             <p class="result-item-line">SHA-256：${esc(result.sha256 || "")}</p>`
+          : `<p class="result-item-line">${esc(result.error || "官方暂未返回文件，请稍后重试。")}</p>`;
+        return `<section class="result-item${result.ok ? "" : " failed"}">
+          <div class="result-item-head"><h3 class="result-item-title">${esc(result.title || "未知教材")} · ${esc(result.label || item.version || "")}</h3><span class="result-item-status">${status}</span></div>
+          ${extra}
+        </section>`;
+      }).join("")
+      : `<p class="version-note">本次请求没有返回结果。</p>`;
+    const dialog = byId("result-dialog");
+    if (typeof dialog.showModal === "function") {
+      if (!dialog.open) dialog.showModal();
+    } else {
+      dialog.setAttribute("open", "");
+    }
+  }
+
+  async function downloadSelected() {
+    if (downloadBusy || selected.size === 0) return;
+    const entries = [...selected.values()];
+    const items = entries.map((entry) => ({ book_id: entry.bookId, version: entry.version }));
+    const needAuth = entries.some((entry) => !entry.public);
+    downloadBusy = true;
+    batchFeedback = needAuth ? "正在校验官方登录状态…" : "正在从官方地址取回文件…";
+    updateBatchBar();
+    try {
+      if (needAuth) {
+        const current = await refreshAuth();
+        if (!current) {
+          batchFeedback = "无法校验官方登录状态，本次没有下载任何文件，请稍后重试。";
+          updateBatchBar();
+          return;
+        }
+        if (!current.logged_in) {
+          batchFeedback = current.check_failed
+            ? "暂时无法验证官方登录状态，本次没有下载任何文件，请稍后重试。"
+            : "所选版本需要登录官方账号，请先用官方 App 扫码登录后再取回。";
+          updateBatchBar();
+          if (!current.check_failed) openAccountDialog();
+          return;
+        }
+      }
+      batchFeedback = "正在从官方地址取回文件，请保持本页打开…";
+      updateBatchBar();
+      let response;
+      try {
+        response = await fetch("/api/download", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ items }),
+        });
+      } catch (_) {
+        batchFeedback = "无法连接本地取回服务，请确认应用仍在运行。";
+        updateBatchBar();
+        return;
+      }
+      let data = {};
+      try { data = await response.json(); } catch (_) { /* handled below */ }
+      if (!response.ok) {
+        if (response.status === 401) {
+          await refreshAuth();
+          batchFeedback = data.error || "官方登录已失效，请重新扫码登录后再取回。";
+          updateBatchBar();
+          openAccountDialog();
+        } else if (response.status === 503) {
+          await refreshAuth();
+          batchFeedback = data.error || "暂时无法验证官方登录状态，本次没有下载任何文件，请稍后重试。";
+          updateBatchBar();
+        } else {
+          batchFeedback = data.error || `取回失败（HTTP ${response.status}），请稍后重试。`;
+          updateBatchBar();
+        }
+        return;
+      }
+      const results = Array.isArray(data.results) ? data.results : [];
+      results.forEach((result, index) => {
+        if (result && result.ok && items[index]) {
+          selected.delete(optionKey(items[index].book_id, items[index].version));
+        }
+      });
+      batchFeedback = "";
+      renderBooks();
+      updateBatchBar();
+      openResult(data, items);
+    } finally {
+      downloadBusy = false;
+      updateBatchBar();
+    }
+  }
+
+  /* ---------- event wiring ---------- */
+
+  function bindEvents() {
+    byId("stage-list").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-stage]");
+      if (!button) return;
+      state.stage = button.dataset.stage;
+      state.subject = "all";
+      state.edition = "all";
+      clearSearch();
+      state.limit = PAGE_SIZE;
+      renderStages();
+      renderFacets();
+      renderBooks();
+    });
+
+    byId("subject-chips").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-subject]");
+      if (!button) return;
+      state.subject = button.dataset.subject;
+      state.edition = "all";
+      clearSearch();
+      if (state.subject !== "all") {
+        const firstEdition = orderedValues(state.stage, "edition").find((edition) => edition !== "未标注" && books.some((book) => book.stage === state.stage && book.subject === state.subject && book.edition === edition && (!state.activeOnly || book.active)));
+        if (firstEdition) state.edition = firstEdition;
+      }
+      state.limit = PAGE_SIZE;
+      renderFacets();
+      renderBooks();
+    });
+
+    byId("edition-chips").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-edition]");
+      if (!button) return;
+      state.edition = button.dataset.edition;
+      clearSearch();
+      state.limit = PAGE_SIZE;
+      renderFacets();
+      renderBooks();
+    });
+
+    let searchTimer = 0;
+    byId("search-input").addEventListener("input", (event) => {
+      window.clearTimeout(searchTimer);
+      const value = event.target.value;
+      searchTimer = window.setTimeout(() => {
+        state.query = value;
+        state.limit = PAGE_SIZE;
+        renderBooks();
+      }, 110);
+    });
+
+    byId("active-only").addEventListener("change", (event) => {
+      state.activeOnly = event.target.checked;
+      state.limit = PAGE_SIZE;
+      validateSelection();
+      renderStages();
+      renderFacets();
+      renderBooks();
+    });
+
+    byId("sort-select").addEventListener("change", (event) => {
+      state.sort = event.target.value;
+      state.limit = PAGE_SIZE;
+      renderBooks();
+    });
+
+    byId("load-more").addEventListener("click", () => {
+      state.limit += PAGE_SIZE;
+      renderBooks();
+    });
+
+    byId("book-list").addEventListener("change", (event) => {
+      const checkbox = event.target.closest("[data-option]");
+      if (!checkbox) return;
+      const bookId = checkbox.dataset.bookId;
+      const version = checkbox.dataset.version;
+      const book = findBook(bookId);
+      const option = book && findOption(book, version);
+      if (!book || !option) return;
+      const key = optionKey(bookId, version);
+      if (checkbox.checked) {
+        selected.set(key, { bookId, version, title: book.title, label: option.label, public: Boolean(option.public) });
+      } else {
+        selected.delete(key);
+      }
+      batchFeedback = "";
+      const label = checkbox.closest(".option-item");
+      if (label) label.classList.toggle("is-selected", checkbox.checked);
+      const row = checkbox.closest(".book-row");
+      if (row) row.classList.toggle("selected", bookSelected(bookId));
+      updateBatchBar();
+    });
+
+    byId("book-list").addEventListener("click", (event) => {
+      const target = event.target.closest("[data-open-book]");
+      if (target) openBook(target.dataset.openBook);
+    });
+
+    byId("book-list").addEventListener("error", (event) => {
+      if (!event.target || event.target.tagName !== "IMG") return;
+      const cover = event.target.closest(".book-cover");
+      if (cover) cover.classList.add("no-cover");
+      event.target.remove();
+    }, true);
+
+    byId("detail-content").addEventListener("click", async (event) => {
+      if (event.target.closest("#detail-close")) {
+        byId("detail-dialog").close();
+        return;
+      }
+      const target = event.target.closest("[data-copy-id]");
+      if (!target) return;
+      const id = target.dataset.copyId;
+      try {
+        await navigator.clipboard.writeText(id);
+        const old = target.textContent;
+        target.textContent = "已复制 ✓";
+        window.setTimeout(() => { target.textContent = old; }, 1500);
+      } catch (_) {
+        window.prompt("复制资源 ID", id);
+      }
+    });
+
+    byId("detail-content").addEventListener("error", (event) => {
+      if (!event.target || event.target.tagName !== "IMG") return;
+      const cover = event.target.closest(".detail-cover");
+      if (cover) cover.classList.add("no-cover");
+      event.target.remove();
+    }, true);
+
+    byId("detail-dialog").addEventListener("click", (event) => {
+      if (event.target === byId("detail-dialog")) byId("detail-dialog").close();
+    });
+
+    byId("clear-selection").addEventListener("click", clearSelection);
+    byId("batch-clear").addEventListener("click", clearSelection);
+    byId("batch-download").addEventListener("click", downloadSelected);
+
+    byId("account-button").addEventListener("click", openAccountDialog);
+    byId("account-close").addEventListener("click", () => byId("account-dialog").close());
+    byId("account-dialog").addEventListener("click", (event) => {
+      if (event.target === byId("account-dialog")) byId("account-dialog").close();
+    });
+    byId("login-button").addEventListener("click", startLogin);
+    byId("logout-button").addEventListener("click", logout);
+    byId("retry-auth").addEventListener("click", async () => {
+      const result = await refreshAuth({ showToast: true });
+      if (result && !result.logged_in && !["starting", "waiting", "scanned"].includes(result.login?.status)) {
+        showToast("当前没有有效的官方登录，请重新扫码。");
+      }
+    });
+
+    byId("result-close").addEventListener("click", () => byId("result-dialog").close());
+    byId("result-ok").addEventListener("click", () => byId("result-dialog").close());
+    byId("result-dialog").addEventListener("click", (event) => {
+      if (event.target === byId("result-dialog")) byId("result-dialog").close();
+    });
+
+    document.addEventListener("keydown", (event) => {
+      const active = document.activeElement;
+      const typing = active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT" || active.isContentEditable);
+      const anyDialogOpen = Boolean(document.querySelector("dialog[open]"));
+      if (event.key === "/" && !typing && !anyDialogOpen) {
+        event.preventDefault();
+        byId("search-input").focus();
+      }
+    });
+  }
+
+  async function loadCatalog() {
+    try {
+      const response = await fetch("/api/catalog", { cache: "no-store", headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      catalog = data && typeof data === "object" ? data : { books: [], taxonomy: {} };
+      books = Array.isArray(catalog.books) ? catalog.books : [];
+      taxonomy = catalog.taxonomy || {};
+      buildSearchBlobs();
+      initFilters();
+      renderStats();
+      renderStages();
+      renderFacets();
+      renderBooks();
+    } catch (_) {
+      byId("result-heading").textContent = "无法读取本地目录";
+      byId("result-summary").textContent = "请确认本地取回应用仍在运行，然后刷新页面。";
+      byId("book-list").innerHTML = "";
+      byId("empty-state").hidden = false;
+      byId("empty-title").textContent = "目录暂时不可用";
+      byId("empty-text").textContent = "本地服务没有返回教材目录。";
+      byId("footer-sync").textContent = "目录读取失败";
+    }
+  }
+
+  bindEvents();
+  updateBatchBar();
+  loadCatalog();
+  refreshAuth();
+})();

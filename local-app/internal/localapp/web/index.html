@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="课本索引本地取回工具：按官方学段、学科和版本浏览教材，扫码登录官方账号后，在本机按需取回当前或历史版本 PDF。">
+  <title>课本索引 · 本地取回</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#catalog">跳到教材目录</a>
+
+  <header class="site-header">
+    <div class="header-inner local-header">
+      <a class="brand" href="/" aria-label="课本索引 · 本地取回">
+        <span class="brand-mark" aria-hidden="true">课</span>
+        <span class="brand-text"><strong>课本索引</strong><small>本地取回 · PDF 保存在本机</small></span>
+      </a>
+      <div class="header-account">
+        <button class="account-chip" id="account-button" type="button" aria-haspopup="dialog" aria-controls="account-dialog" aria-label="打开账户与登录">
+          <span class="account-avatar" aria-hidden="true">
+            <svg id="account-guest-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.5"></circle><path d="M5 20c.8-3.5 3.3-5.5 7-5.5s6.2 2 7 5.5"></path></svg>
+            <img id="account-avatar" alt="" referrerpolicy="no-referrer" hidden>
+            <span id="account-avatar-fallback" hidden></span>
+          </span>
+          <span class="account-name" id="account-name">登录</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="directory-head local-intro" aria-labelledby="page-title">
+      <div class="directory-copy">
+        <p class="eyebrow">国家中小学智慧教育平台 · 电子教材</p>
+        <h1 id="page-title">教材目录</h1>
+        <p>按官方学段、学科和版本查找。选中需要的版本，一次取回到这台电脑。</p>
+      </div>
+      <dl class="directory-stats local-stats" aria-label="目录概览">
+        <div><dt>在架教材</dt><dd id="stat-books">—</dd></div>
+        <div><dt>可选版本</dt><dd id="stat-options">—</dd></div>
+        <div><dt>公开直取</dt><dd id="stat-public">—</dd></div>
+        <div><dt>需登录</dt><dd id="stat-auth">—</dd></div>
+      </dl>
+    </section>
+
+    <section class="catalog-section local-catalog" id="catalog" aria-labelledby="catalog-heading">
+      <h2 class="sr-only" id="catalog-heading">教材目录筛选</h2>
+      <div class="catalog-layout">
+        <aside class="stage-sidebar" aria-labelledby="stage-heading">
+          <div class="sidebar-heading">
+            <span class="sidebar-kicker">电子教材</span>
+            <h2 id="stage-heading">选择学段</h2>
+          </div>
+          <div class="stage-list" id="stage-list" role="tablist" aria-label="学段"></div>
+          <div class="sidebar-filter">
+            <label class="check"><input type="checkbox" id="active-only" checked><span>只看在架教材</span></label>
+            <p>取消后会包含已下架教材的元数据；能否取回以官方服务器返回为准。</p>
+          </div>
+          <div class="sidebar-note">
+            <strong>目录只存索引</strong>
+            <p>题目、版本和文件指纹来自公开元数据。PDF 只在取回时从官方地址下载，不经过仓库或第三方服务器。</p>
+          </div>
+        </aside>
+
+        <div class="catalog-main">
+          <div class="search-row">
+            <label class="search-box">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4.2-4.2"></path></svg>
+              <span class="sr-only">搜索教材</span>
+              <input id="search-input" type="search" autocomplete="off" placeholder="搜索书名、出版社或 ISBN" aria-label="搜索教材">
+            </label>
+            <span class="search-hint">按 <kbd>/</kbd> 搜索</span>
+          </div>
+
+          <div class="facet-row">
+            <div class="facet-heading"><span>学科</span><small id="subject-count"></small></div>
+            <div class="chips" id="subject-chips" role="group" aria-label="学科"></div>
+          </div>
+          <div class="facet-row">
+            <div class="facet-heading"><span>版本</span><small id="edition-count"></small></div>
+            <div class="chips" id="edition-chips" role="group" aria-label="版本"></div>
+          </div>
+
+          <div class="result-toolbar">
+            <div>
+              <h2 class="result-title" id="result-heading">教材目录</h2>
+              <p class="result-summary" id="result-summary"></p>
+            </div>
+            <div class="toolbar-actions">
+              <span id="selection-summary">已选 0 项</span>
+              <button class="text-button" id="clear-selection" type="button" hidden>清空选择</button>
+              <label class="sort-label">排序
+                <select id="sort-select" aria-label="排序方式">
+                  <option value="official">官方顺序</option>
+                  <option value="title">书名</option>
+                  <option value="updated">最近更新</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div class="book-list" id="book-list" aria-live="polite"></div>
+          <div class="empty-state" id="empty-state" hidden>
+            <strong id="empty-title">没有找到这本书</strong>
+            <p id="empty-text">试试减少关键词，或重选一个学段。</p>
+          </div>
+          <div class="load-more-wrap" id="load-more-wrap" hidden>
+            <button class="button button-outline" id="load-more" type="button">显示更多教材</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="batch-bar" id="batch-bar" role="region" aria-label="已选教材" hidden>
+      <div class="batch-info">
+        <strong id="batch-count">已选择 0 项</strong>
+        <span id="batch-note"></span>
+      </div>
+      <div class="batch-actions">
+        <button class="batch-clear" id="batch-clear" type="button">清空</button>
+        <button class="button button-primary" id="batch-download" type="button">取回所选</button>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div>
+        <strong>课本索引 · 本地取回</strong>
+        <p>目录来自官方公开元数据；PDF 直接连接官方地址下载到本机。文件最终能否取回，以官方当时的接口与账号权限为准。</p>
+      </div>
+      <div class="footer-meta">
+        <span class="pulse-dot" aria-hidden="true"></span><span id="footer-sync">正在读取目录…</span><br>
+        <span>凭据和下载文件只保存在这台电脑</span>
+      </div>
+    </div>
+  </footer>
+
+  <dialog class="book-dialog" id="detail-dialog" aria-labelledby="detail-title">
+    <div class="dialog-inner" id="detail-content"></div>
+  </dialog>
+
+  <dialog class="book-dialog result-dialog" id="result-dialog" aria-labelledby="result-dialog-title">
+    <div class="dialog-inner">
+      <button class="dialog-close" id="result-close" type="button" aria-label="关闭取回结果">×</button>
+      <p class="eyebrow">取回结果</p>
+      <h2 class="result-dialog-title" id="result-dialog-title">文件去向</h2>
+      <p class="result-dialog-summary" id="result-dialog-summary"></p>
+      <div class="result-list" id="result-list"></div>
+      <div class="account-actions"><button class="button button-primary" id="result-ok" type="button">知道了</button></div>
+    </div>
+  </dialog>
+
+  <dialog class="book-dialog account-dialog" id="account-dialog" aria-label="官方账号与登录">
+    <div class="dialog-inner account-inner">
+      <button class="dialog-close" id="account-close" type="button" aria-label="关闭账户页面">×</button>
+
+      <section id="account-user" hidden>
+        <p class="eyebrow">官方账号</p>
+        <h2 id="account-title">已登录</h2>
+        <div class="account-profile">
+          <span class="account-avatar account-avatar-large" aria-hidden="true">
+            <img id="profile-avatar" alt="" referrerpolicy="no-referrer" hidden>
+            <span id="profile-avatar-fallback" hidden></span>
+          </span>
+          <div class="account-profile-copy">
+            <span class="account-profile-label">官方头像</span>
+            <strong>已登录官方账号</strong>
+          </div>
+        </div>
+        <p class="account-privacy">页面只读取并展示你的官方头像，不会读取或展示姓名、手机号、邮箱、账号 ID 或登录凭据。</p>
+        <p class="account-privacy">登录凭据仅保存在本机，用于向官方申请历史版本文件。退出登录会删除本机凭据，并停止正在进行的扫码登录。</p>
+        <p class="account-warning" id="account-warning" role="alert" hidden></p>
+        <div class="account-actions">
+          <button class="button button-outline danger-button" id="logout-button" type="button">退出登录</button>
+        </div>
+      </section>
+
+      <section id="account-guest">
+        <p class="eyebrow">官方账号</p>
+        <h2 id="account-title-guest">扫码登录</h2>
+        <p class="account-privacy">公开版本无需登录。历史版本需要官方账号：使用「智慧中小学」App 扫码并确认，凭据只保存在这台电脑。</p>
+        <p class="account-warning" id="auth-warning" role="alert" hidden></p>
+        <div class="qr-box" id="qr-box" hidden>
+          <img id="qr-image" alt="官方登录二维码" width="220" height="220">
+        </div>
+        <p class="login-message" id="login-message" role="status" aria-live="polite"></p>
+        <div class="account-actions">
+          <button class="button button-primary" id="login-button" type="button">获取登录二维码</button>
+          <button class="button button-outline" id="retry-auth" type="button">重新检查登录状态</button>
+        </div>
+        <p class="account-privacy">二维码来自官方登录接口，仅用于本次登录。登录成功后，右上角只显示你的官方头像。</p>
+      </section>
+    </div>
+  </dialog>
+</body>
+</html>
