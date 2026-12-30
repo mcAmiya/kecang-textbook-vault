@@ -1,10 +1,72 @@
 (() => {
   "use strict";
 
-  const PAGE_SIZE = 12;
+  const THEME_KEY = "kecang.theme";
+  const THEME_CHOICES = ["system", "light", "dark"];
+  const THEME_BG = { light: "#f4f3ee", dark: "#0d1412" };
   const byId = (id) => document.getElementById(id);
   const esc = (value) => String(value == null ? "" : value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
   const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
+
+  /* ---------- theme ----------
+   * 本脚本在 <head> 中同步加载并立即执行主题预应用，早于样式表与首次绘制，
+   * 因此深色偏好下不会先闪一帧白底。DOM 相关初始化统一放在 initApp()。 */
+
+  const themeQuery = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+  function readThemePreference() {
+    try {
+      const stored = window.localStorage.getItem(THEME_KEY);
+      if (THEME_CHOICES.includes(stored)) return stored;
+    } catch (_) {
+      /* 存储被禁用时退回跟随系统 */
+    }
+    return "system";
+  }
+
+  let themePreference = readThemePreference();
+
+  function resolvedTheme() {
+    if (themePreference === "dark") return "dark";
+    if (themePreference === "light") return "light";
+    return themeQuery && themeQuery.matches ? "dark" : "light";
+  }
+
+  function applyTheme() {
+    const theme = resolvedTheme();
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    root.dataset.themePreference = themePreference;
+    root.style.colorScheme = theme;
+    root.style.backgroundColor = THEME_BG[theme];
+    const group = byId("theme-switch");
+    if (!group) return;
+    const label = themePreference === "system" ? `跟随系统（当前${theme === "dark" ? "深色" : "浅色"}）` : theme === "dark" ? "深色" : "浅色";
+    group.setAttribute("aria-label", `外观主题：${label}`);
+    for (const button of group.querySelectorAll("[data-theme-choice]")) {
+      button.setAttribute("aria-pressed", button.dataset.themeChoice === themePreference ? "true" : "false");
+    }
+  }
+
+  function setThemePreference(value) {
+    if (!THEME_CHOICES.includes(value)) return;
+    themePreference = value;
+    try {
+      window.localStorage.setItem(THEME_KEY, value);
+    } catch (_) {
+      /* 存储不可用时本次会话内仍然生效 */
+    }
+    applyTheme();
+  }
+
+  function bindThemeMedia() {
+    if (!themeQuery) return;
+    const onChange = () => { if (themePreference === "system") applyTheme(); };
+    if (typeof themeQuery.addEventListener === "function") themeQuery.addEventListener("change", onChange);
+    else if (typeof themeQuery.addListener === "function") themeQuery.addListener(onChange);
+  }
+
+  applyTheme();
 
   let catalog = { books: [], taxonomy: {} };
   let books = [];
@@ -17,9 +79,9 @@
     query: "",
     activeOnly: true,
     sort: "official",
-    limit: PAGE_SIZE,
   };
   const selected = new Map();
+  let sessionPanelOpen = false;
   let auth = { logged_in: false, login: { status: "idle", message: "" } };
   let authEpoch = 0;
   let pollTimer = 0;
@@ -267,7 +329,87 @@
     selected.clear();
     batchFeedback = "";
     renderBooks();
+    renderSelectionPanel();
+    setSelectionPanelOpen(false);
     updateBatchBar();
+  }
+
+  function syncSelectionDOM() {
+    const list = byId("book-list");
+    if (!list) return;
+    for (const input of list.querySelectorAll("input[data-option]")) {
+      const on = selected.has(optionKey(input.dataset.bookId, input.dataset.version));
+      if (input.checked !== on) input.checked = on;
+      const label = input.closest(".option-item");
+      if (label) label.classList.toggle("is-selected", on);
+    }
+    for (const row of list.querySelectorAll(".book-row")) {
+      row.classList.toggle("selected", bookSelected(row.dataset.id));
+    }
+  }
+
+  function selectionItemHTML(entry) {
+    const safeTitle = esc(entry.title || "未命名教材");
+    const safeLabel = esc(entry.label || entry.version);
+    const isPublic = Boolean(entry.public);
+    const safeId = esc(entry.bookId);
+    const safeVersion = esc(entry.version);
+    return `<li class="selection-item" data-book-id="${safeId}" data-version="${safeVersion}">
+      <span class="selection-item-main">
+        <span class="selection-item-title" title="${safeTitle}">${safeTitle}</span>
+        <span class="selection-item-meta">
+          <span class="selection-item-version">${safeLabel}</span>
+          <em class="option-badge ${isPublic ? "public" : "private"}">${isPublic ? "可直取" : "需登录"}</em>
+        </span>
+      </span>
+      <button class="selection-remove" type="button" data-remove-selection data-book-id="${safeId}" data-version="${safeVersion}" aria-label="移除《${safeTitle}》${safeLabel}">移除</button>
+    </li>`;
+  }
+
+  function renderSelectionPanel() {
+    const list = byId("selection-list");
+    if (!list) return;
+    const entries = selectionEntries();
+    const count = entries.length;
+    byId("selection-panel-count").textContent = `共 ${count} 项`;
+    list.innerHTML = entries.map(selectionItemHTML).join("");
+    list.hidden = count === 0;
+    byId("selection-empty").hidden = count !== 0;
+  }
+
+  function selectionEntries() {
+    return [...selected.entries()].map(([key, item]) => ({ key, ...item }));
+  }
+
+  function setSelectionPanelOpen(open) {
+    const panel = byId("selection-panel");
+    const toggle = byId("batch-review");
+    if (!panel || !toggle) return;
+    const next = Boolean(open) && selected.size > 0;
+    sessionPanelOpen = next;
+    panel.hidden = !next;
+    toggle.setAttribute("aria-expanded", next ? "true" : "false");
+    toggle.classList.toggle("is-open", next);
+  }
+
+  function removeSelection(bookId, version, index) {
+    if (!selected.delete(optionKey(bookId, version))) return;
+    batchFeedback = "";
+    syncSelectionDOM();
+    renderSelectionPanel();
+    updateBatchBar();
+    const list = byId("selection-list");
+    if (selected.size > 0 && list) {
+      const buttons = list.querySelectorAll("[data-remove-selection]");
+      const target = buttons[Math.min(Math.max(index, 0), buttons.length - 1)];
+      if (target) {
+        target.focus();
+        return;
+      }
+    }
+    const bar = byId("batch-bar");
+    const fallback = bar && !bar.hidden ? byId("batch-review") : byId("search-input");
+    if (fallback) fallback.focus();
   }
 
   function updateBatchBar() {
@@ -275,9 +417,13 @@
     const bar = byId("batch-bar");
     if (!bar) return;
     bar.hidden = count === 0;
+    if (count === 0 && sessionPanelOpen) setSelectionPanelOpen(false);
     byId("selection-summary").textContent = `已选 ${count} 项`;
     byId("clear-selection").hidden = count === 0;
     byId("batch-count").textContent = `已选择 ${count} 项`;
+    byId("batch-review-count").textContent = String(count);
+    byId("selection-panel-count").textContent = `共 ${count} 项`;
+    document.body.classList.toggle("has-selection", count > 0);
     const need = needsAuthCount();
     let note = "";
     if (need > 0) {
@@ -288,9 +434,12 @@
       note = "全部为公开版本，可直接从官方地址取回。";
     }
     byId("batch-note").textContent = batchFeedback || note;
-    const button = byId("batch-download");
-    button.disabled = downloadBusy || count === 0;
-    button.textContent = downloadBusy ? "正在取回…" : `取回所选（${count}）`;
+    for (const id of ["batch-download", "selection-panel-download"]) {
+      const button = byId(id);
+      if (!button) continue;
+      button.disabled = downloadBusy || count === 0;
+      button.textContent = downloadBusy ? "正在取回…" : `取回所选（${count}）`;
+    }
   }
 
   /* ---------- catalog rendering ---------- */
@@ -424,7 +573,6 @@
     ensureStage();
     const list = byId("book-list");
     const empty = byId("empty-state");
-    const loadWrap = byId("load-more-wrap");
     if (!books.length) {
       byId("result-heading").textContent = "目录还是空的";
       byId("result-summary").textContent = "请先运行一次元数据同步和补录。";
@@ -432,24 +580,21 @@
       empty.hidden = false;
       byId("empty-title").textContent = "还没有教材";
       byId("empty-text").textContent = "同步官方元数据后，这里会显示教材目录。";
-      loadWrap.hidden = true;
       updateBatchBar();
       return;
     }
     const result = filteredBooks();
     const query = state.query.trim();
-    const shown = Math.min(state.limit, result.length);
     byId("result-heading").textContent = query ? `全库搜索：“${query}”` : selectedFilterLabel();
     byId("result-summary").textContent = result.length
-      ? `共 ${result.length.toLocaleString("zh-CN")} 本教材，当前显示 ${shown.toLocaleString("zh-CN")} 本${query ? " · 搜索覆盖全部学段" : ""}${state.activeOnly ? "" : " · 含已下架"}`
+      ? `共 ${result.length.toLocaleString("zh-CN")} 本教材，已全部显示${query ? " · 搜索覆盖全部学段" : ""}${state.activeOnly ? "" : " · 含已下架"}`
       : "当前筛选下没有匹配的教材";
-    list.innerHTML = result.slice(0, shown).map(rowHTML).join("");
+    list.innerHTML = result.map(rowHTML).join("");
     empty.hidden = result.length !== 0;
     if (!result.length) {
       byId("empty-title").textContent = "没有找到这本书";
       byId("empty-text").textContent = "试试减少关键词，或重选学段、学科与版本。";
     }
-    loadWrap.hidden = result.length <= shown;
     updateBatchBar();
   }
 
@@ -772,6 +917,7 @@
       });
       batchFeedback = "";
       renderBooks();
+      renderSelectionPanel();
       updateBatchBar();
       openResult(data, items);
     } finally {
@@ -790,7 +936,6 @@
       state.subject = "all";
       state.edition = "all";
       clearSearch();
-      state.limit = PAGE_SIZE;
       renderStages();
       renderFacets();
       renderBooks();
@@ -806,7 +951,6 @@
         const firstEdition = orderedValues(state.stage, "edition").find((edition) => edition !== "未标注" && books.some((book) => book.stage === state.stage && book.subject === state.subject && book.edition === edition && (!state.activeOnly || book.active)));
         if (firstEdition) state.edition = firstEdition;
       }
-      state.limit = PAGE_SIZE;
       renderFacets();
       renderBooks();
     });
@@ -816,7 +960,6 @@
       if (!button) return;
       state.edition = button.dataset.edition;
       clearSearch();
-      state.limit = PAGE_SIZE;
       renderFacets();
       renderBooks();
     });
@@ -827,14 +970,12 @@
       const value = event.target.value;
       searchTimer = window.setTimeout(() => {
         state.query = value;
-        state.limit = PAGE_SIZE;
         renderBooks();
       }, 110);
     });
 
     byId("active-only").addEventListener("change", (event) => {
       state.activeOnly = event.target.checked;
-      state.limit = PAGE_SIZE;
       validateSelection();
       renderStages();
       renderFacets();
@@ -843,12 +984,6 @@
 
     byId("sort-select").addEventListener("change", (event) => {
       state.sort = event.target.value;
-      state.limit = PAGE_SIZE;
-      renderBooks();
-    });
-
-    byId("load-more").addEventListener("click", () => {
-      state.limit += PAGE_SIZE;
       renderBooks();
     });
 
@@ -871,6 +1006,7 @@
       if (label) label.classList.toggle("is-selected", checkbox.checked);
       const row = checkbox.closest(".book-row");
       if (row) row.classList.toggle("selected", bookSelected(bookId));
+      renderSelectionPanel();
       updateBatchBar();
     });
 
@@ -918,6 +1054,31 @@
     byId("clear-selection").addEventListener("click", clearSelection);
     byId("batch-clear").addEventListener("click", clearSelection);
     byId("batch-download").addEventListener("click", downloadSelected);
+    byId("selection-panel-clear").addEventListener("click", clearSelection);
+    byId("selection-panel-download").addEventListener("click", downloadSelected);
+    byId("batch-review").addEventListener("click", () => setSelectionPanelOpen(!sessionPanelOpen));
+    byId("selection-panel-close").addEventListener("click", () => {
+      setSelectionPanelOpen(false);
+      byId("batch-review").focus();
+    });
+    byId("selection-list").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-remove-selection]");
+      if (!button) return;
+      const list = byId("selection-list");
+      const item = button.closest(".selection-item");
+      const items = list ? [...list.querySelectorAll(".selection-item")] : [];
+      const index = item ? items.indexOf(item) : 0;
+      removeSelection(button.dataset.bookId, button.dataset.version, index);
+    });
+
+    const themeSwitch = byId("theme-switch");
+    if (themeSwitch) {
+      themeSwitch.addEventListener("click", (event) => {
+        const button = event.target.closest("[data-theme-choice]");
+        if (!button) return;
+        setThemePreference(button.dataset.themeChoice);
+      });
+    }
 
     byId("account-button").addEventListener("click", openAccountDialog);
     byId("account-close").addEventListener("click", () => byId("account-dialog").close());
@@ -947,6 +1108,11 @@
         event.preventDefault();
         byId("search-input").focus();
       }
+      if (event.key === "Escape" && sessionPanelOpen && !anyDialogOpen) {
+        event.preventDefault();
+        setSelectionPanelOpen(false);
+        byId("batch-review").focus();
+      }
     });
   }
 
@@ -975,8 +1141,18 @@
     }
   }
 
-  bindEvents();
-  updateBatchBar();
-  loadCatalog();
-  refreshAuth();
+  function initApp() {
+    applyTheme();
+    bindThemeMedia();
+    bindEvents();
+    updateBatchBar();
+    loadCatalog();
+    refreshAuth();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initApp, { once: true });
+  } else {
+    initApp();
+  }
 })();

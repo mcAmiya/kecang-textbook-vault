@@ -3,12 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <meta name="description" content="课藏：官方教材本地取回工具。按官方学段、学科和版本浏览教材，扫码登录官方账号后，在本机按需取回当前或历史版本 PDF。">
   <title>课藏 · 官方教材本地取回</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <!-- app.js 先于样式加载：在首次绘制前应用深浅色，避免深色偏好下闪白。 -->
+  <script src="app.js"></script>
   <link rel="stylesheet" href="style.css">
-  <script defer src="app.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#catalog">跳到教材目录</a>
@@ -20,6 +21,20 @@
         <span class="brand-text"><strong>课藏</strong><small>官方教材 · 本地取回</small></span>
       </a>
       <div class="header-account">
+        <div class="theme-switch" id="theme-switch" role="group" aria-label="外观主题">
+          <button class="theme-option" type="button" data-theme-choice="system" aria-pressed="true" title="跟随系统外观">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>
+            <span>跟随系统</span>
+          </button>
+          <button class="theme-option" type="button" data-theme-choice="light" aria-pressed="false" title="浅色外观">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg>
+            <span>浅色</span>
+          </button>
+          <button class="theme-option" type="button" data-theme-choice="dark" aria-pressed="false" title="深色外观">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"></path></svg>
+            <span>深色</span>
+          </button>
+        </div>
         <button class="account-chip" id="account-button" type="button" aria-haspopup="dialog" aria-controls="account-dialog" aria-label="打开账户与登录">
           <span class="account-avatar" aria-hidden="true">
             <svg id="account-guest-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.5"></circle><path d="M5 20c.8-3.5 3.3-5.5 7-5.5s6.2 2 7 5.5"></path></svg>
@@ -108,21 +123,46 @@
             <strong id="empty-title">没有找到这本书</strong>
             <p id="empty-text">试试减少关键词，或重选一个学段。</p>
           </div>
-          <div class="load-more-wrap" id="load-more-wrap" hidden>
-            <button class="button button-outline" id="load-more" type="button">显示更多教材</button>
-          </div>
         </div>
       </div>
     </section>
 
-    <div class="batch-bar" id="batch-bar" role="region" aria-label="已选教材" hidden>
-      <div class="batch-info">
-        <strong id="batch-count">已选择 0 项</strong>
-        <span id="batch-note"></span>
-      </div>
-      <div class="batch-actions">
-        <button class="batch-clear" id="batch-clear" type="button">清空</button>
-        <button class="button button-primary" id="batch-download" type="button">取回所选</button>
+    <div class="batch-dock" id="batch-dock">
+      <section class="selection-panel" id="selection-panel" role="region" aria-label="已选教材与版本清单" hidden>
+        <div class="selection-panel-head">
+          <div class="selection-panel-title">
+            <h2>已选清单</h2>
+            <span id="selection-panel-count" aria-live="polite">共 0 项</span>
+          </div>
+          <button class="selection-panel-close" id="selection-panel-close" type="button" aria-label="收起已选清单">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+            <span>收起</span>
+          </button>
+        </div>
+        <ul class="selection-list" id="selection-list" aria-label="已选教材与版本"></ul>
+        <p class="selection-empty" id="selection-empty" hidden>还没有选择任何版本。</p>
+        <div class="selection-panel-foot">
+          <p class="selection-hint">核对教材与版本，确认无误后一次取回。</p>
+          <div class="selection-panel-actions">
+            <button class="batch-clear" id="selection-panel-clear" type="button">清空</button>
+            <button class="button button-primary" id="selection-panel-download" type="button">取回所选</button>
+          </div>
+        </div>
+      </section>
+      <div class="batch-bar" id="batch-bar" role="region" aria-label="已选教材" hidden>
+        <div class="batch-info">
+          <strong id="batch-count">已选择 0 项</strong>
+          <span id="batch-note"></span>
+        </div>
+        <div class="batch-actions">
+          <button class="batch-review" id="batch-review" type="button" aria-expanded="false" aria-controls="selection-panel">
+            <span class="batch-review-label">查看已选</span>
+            <span class="batch-review-count" id="batch-review-count">0</span>
+            <svg class="batch-review-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"></path></svg>
+          </button>
+          <button class="batch-clear" id="batch-clear" type="button">清空</button>
+          <button class="button button-primary" id="batch-download" type="button">取回所选</button>
+        </div>
       </div>
     </div>
 
