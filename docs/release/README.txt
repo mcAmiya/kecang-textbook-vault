@@ -17,7 +17,7 @@
    登录凭据、目录缓存和自动更新都需要程序所在目录可写。
 
 3. 首次启动的系统提醒
-   本项目是免费开源工具，没有购买 Apple/Windows 商业代码签名。
+   本项目是免费工具，没有购买 Apple/Windows 商业代码签名。
    - macOS 提示“无法验证开发者”时：在 Finder 对 kecang 右键 → 打开；
      或到 系统设置 → 隐私与安全性 里允许打开。也可在终端执行：
        xattr -d com.apple.quarantine ./kecang
