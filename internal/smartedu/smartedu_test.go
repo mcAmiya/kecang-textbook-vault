@@ -372,3 +372,165 @@ func TestDefaultPrivateURL(t *testing.T) {
 		t.Fatal("non-official host should not be rewritten")
 	}
 }
+
+func TestAssetMirrorURLs(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{
+			name: "r1 public tries working r2 and r3 before r1",
+			raw:  "https://r1-ndr.ykt.cbern.com.cn:8443/edu_product/a.pdf?x=1",
+			want: []string{
+				"https://r2-ndr.ykt.cbern.com.cn:8443/edu_product/a.pdf?x=1",
+				"https://r3-ndr.ykt.cbern.com.cn:8443/edu_product/a.pdf?x=1",
+				"https://r1-ndr.ykt.cbern.com.cn:8443/edu_product/a.pdf?x=1",
+			},
+		},
+		{
+			name: "r2 keeps original first",
+			raw:  "https://r2-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
+			want: []string{
+				"https://r2-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
+				"https://r3-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
+				"https://r1-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
+			},
+		},
+		{
+			name: "r3 keeps original first",
+			raw:  "https://r3-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
+			want: []string{
+				"https://r3-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
+				"https://r2-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
+				"https://r1-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
+			},
+		},
+		{
+			name: "private host keeps private marker",
+			raw:  "https://r1-ndr-private.ykt.cbern.com.cn/edu_product/a.pdf",
+			want: []string{
+				"https://r2-ndr-private.ykt.cbern.com.cn/edu_product/a.pdf",
+				"https://r3-ndr-private.ykt.cbern.com.cn/edu_product/a.pdf",
+				"https://r1-ndr-private.ykt.cbern.com.cn/edu_product/a.pdf",
+			},
+		},
+		{
+			name: "non mirror host is untouched",
+			raw:  "http://127.0.0.1:8080/a.pdf",
+			want: []string{"http://127.0.0.1:8080/a.pdf"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := url.Parse(tc.raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := assetMirrorURLs(parsed)
+			if len(got) != len(tc.want) {
+				t.Fatalf("candidate count = %d, want %d", len(got), len(tc.want))
+			}
+			for i := range got {
+				if got[i].String() != tc.want[i] {
+					t.Errorf("candidate[%d] = %s, want %s", i, got[i], tc.want[i])
+				}
+			}
+			if parsed.String() != tc.raw {
+				t.Fatalf("assetMirrorURLs mutated input URL to %s", parsed)
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func testHTTPResponse(req *http.Request, status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)), Request: req,
+	}
+}
+
+func TestDownloadFallsBackFromRejectedR1ToWorkingMirror(t *testing.T) {
+	payload := pdfBytes("served by r3 mirror")
+	var hosts []string
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hosts = append(hosts, req.URL.Host)
+		switch req.URL.Hostname() {
+		case "r2-ndr.ykt.cbern.com.cn":
+			return testHTTPResponse(req, http.StatusForbidden, "AccessDenied"), nil
+		case "r3-ndr.ykt.cbern.com.cn":
+			return testHTTPResponse(req, http.StatusOK, string(payload)), nil
+		default:
+			return testHTTPResponse(req, http.StatusForbidden, "AccessDenied"), nil
+		}
+	})}
+	out := filepath.Join(t.TempDir(), "current.pdf")
+	result, err := Download(context.Background(), "https://r1-ndr.ykt.cbern.com.cn/edu_product/a.pdf", out, filepath.Join(t.TempDir(), "missing-token.json"), client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Authenticated || result.Bytes != int64(len(payload)) {
+		t.Fatalf("result = %+v", result)
+	}
+	got, err := os.ReadFile(out)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded bytes = %q, %v", got, err)
+	}
+	if want := []string{"r2-ndr.ykt.cbern.com.cn", "r3-ndr.ykt.cbern.com.cn"}; len(hosts) != len(want) || hosts[0] != want[0] || hosts[1] != want[1] {
+		t.Fatalf("attempt hosts = %v, want %v", hosts, want)
+	}
+}
+
+func TestDownloadFallsBackThroughPrivateMirrorsWhenAllPublicReject(t *testing.T) {
+	const accessToken = "mirror-private-access-token"
+	payload := pdfBytes("private mirror payload")
+	var hosts []string
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hosts = append(hosts, req.URL.Host)
+		host := req.URL.Hostname()
+		if !strings.Contains(host, "-private.") {
+			return testHTTPResponse(req, http.StatusForbidden, "AccessDenied"), nil
+		}
+		if host == "r2-ndr-private.ykt.cbern.com.cn" && req.Header.Get("X-ND-AUTH") != "" && req.Header.Get("Range") == "bytes=0-" {
+			resp := testHTTPResponse(req, http.StatusPartialContent, string(payload))
+			resp.Header.Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+			return resp, nil
+		}
+		return testHTTPResponse(req, http.StatusForbidden, "AccessDenied"), nil
+	})}
+	tokenPath := filepath.Join(t.TempDir(), "token.json")
+	if err := SaveCredentials(tokenPath, &Credentials{Token: map[string]any{"access_token": accessToken, "mac_key": "mirror-mac-key"}}); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "old.pdf")
+	result, err := Download(context.Background(), "https://r1-ndr.ykt.cbern.com.cn/edu_product/old.pdf", out, tokenPath, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Authenticated || result.Bytes != int64(len(payload)) {
+		t.Fatalf("result = %+v", result)
+	}
+	want := []string{
+		"r2-ndr.ykt.cbern.com.cn", "r3-ndr.ykt.cbern.com.cn", "r1-ndr.ykt.cbern.com.cn",
+		"r2-ndr-private.ykt.cbern.com.cn",
+	}
+	if len(hosts) != len(want) {
+		t.Fatalf("attempt hosts = %v, want %v", hosts, want)
+	}
+	for i := range want {
+		if hosts[i] != want[i] {
+			t.Fatalf("attempt hosts = %v, want %v", hosts, want)
+		}
+	}
+	got, err := os.ReadFile(out)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded bytes = %q, %v", got, err)
+	}
+}

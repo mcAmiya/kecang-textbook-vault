@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +21,7 @@ import (
 const downloadUserAgent = "kecang-textbook-vault/1.0"
 
 var contentRangePattern = regexp.MustCompile(`^bytes (\d+)-(\d+)/(\d+)$`)
+var officialMirrorHostPattern = regexp.MustCompile(`^r([123])-ndr(?:-private)?\.ykt\.cbern\.com\.cn$`)
 
 // DownloadResult describes a verified local PDF retrieval.
 type DownloadResult struct {
@@ -82,6 +84,43 @@ func defaultPrivateURL(parsed *url.URL) error {
 	return nil
 }
 
+// assetMirrorURLs returns equivalent official CDN URLs in the order they
+// should be attempted. The r1 public node can reject requests with HTTP 403
+// while r2/r3 serve the same object, so r1 links are tried through r2 first.
+// Non-mirror hosts are returned unchanged.
+func assetMirrorURLs(parsed *url.URL) []*url.URL {
+	if parsed == nil {
+		return nil
+	}
+	match := officialMirrorHostPattern.FindStringSubmatch(strings.ToLower(parsed.Hostname()))
+	if len(match) != 2 {
+		u := *parsed
+		return []*url.URL{&u}
+	}
+	// r2 and r3 are known working mirrors; keep r3 first when it was the
+	// original host, otherwise prefer r2. The r1 node is never first.
+	order := []string{"2", "3", "1"}
+	if match[1] == "3" {
+		order = []string{"3", "2", "1"}
+	}
+	privacy := ""
+	if strings.Contains(strings.ToLower(parsed.Hostname()), "-private.") {
+		privacy = "-private"
+	}
+	port := parsed.Port()
+	out := make([]*url.URL, 0, len(order))
+	for _, number := range order {
+		u := *parsed
+		host := "r" + number + "-ndr" + privacy + ".ykt.cbern.com.cn"
+		if port != "" {
+			host = net.JoinHostPort(host, port)
+		}
+		u.Host = host
+		out = append(out, &u)
+	}
+	return out
+}
+
 func downloadWithRewrite(ctx context.Context, rawURL, outputPath, tokenPath string, client *http.Client, toPrivate privateURLRewriter) (DownloadResult, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	parsed, err := url.Parse(rawURL)
@@ -97,23 +136,49 @@ func downloadWithRewrite(ctx context.Context, rawURL, outputPath, tokenPath stri
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	baseURLs := assetMirrorURLs(parsed)
 	if !strings.Contains(parsed.Hostname(), "-private.") {
-		tmp, result, status, err := fetchAttempt(ctx, client, rawURL, outputPath, nil)
-		if err == nil {
-			if renameErr := publishDownload(tmp, outputPath); renameErr != nil {
-				return DownloadResult{}, renameErr
+		var firstErr error
+		authRejected := false
+		for _, candidate := range baseURLs {
+			tmp, result, status, fetchErr := fetchAttempt(ctx, client, candidate.String(), outputPath, nil)
+			if fetchErr == nil {
+				if renameErr := publishDownload(tmp, outputPath); renameErr != nil {
+					return DownloadResult{}, renameErr
+				}
+				result.Path = outputPath
+				return result, nil
 			}
-			result.Path = outputPath
-			return result, nil
+			if firstErr == nil {
+				firstErr = fetchErr
+			}
+			if isAuthStatus(status) {
+				authRejected = true
+			}
+			if ctx.Err() != nil {
+				return DownloadResult{}, fetchErr
+			}
 		}
-		if status == 0 || !isAuthStatus(status) {
-			return DownloadResult{}, err
+		if !authRejected {
+			return DownloadResult{}, firstErr
 		}
 	}
 
-	privateURL := *parsed
-	if err := toPrivate(&privateURL); err != nil {
-		return DownloadResult{}, err
+	privateURLs := make([]*url.URL, 0, len(baseURLs))
+	var rewriteErr error
+	for _, candidate := range baseURLs {
+		privateURL := *candidate
+		if err := toPrivate(&privateURL); err != nil {
+			rewriteErr = err
+			continue
+		}
+		privateURLs = append(privateURLs, &privateURL)
+	}
+	if len(privateURLs) == 0 {
+		if rewriteErr == nil {
+			rewriteErr = fmt.Errorf("该地址不是可切换为私有访问的官方资源域名")
+		}
+		return DownloadResult{}, rewriteErr
 	}
 	if tokenPath == "" {
 		tokenPath, err = DefaultTokenPath()
@@ -129,41 +194,63 @@ func downloadWithRewrite(ctx context.Context, rawURL, outputPath, tokenPath stri
 	// Private CDN: first use the official MAC header with an open-ended Range.
 	// Some legacy PDFs reject the MAC form but accept the official browser's
 	// accessToken query parameter, so that is a safe fallback.
-	signedURL := privateURL.String()
-	modify := func(req *http.Request) error {
-		req.Header.Set("Range", "bytes=0-")
-		return creds.SignRequest(req, time.Now())
-	}
-	tmp, result, _, signedErr := fetchAttempt(ctx, client, signedURL, outputPath, modify)
-	if signedErr == nil {
-		if renameErr := publishDownload(tmp, outputPath); renameErr != nil {
-			return DownloadResult{}, renameErr
+	var lastErr error
+	var lastSafeURL string
+	for _, privateURL := range privateURLs {
+		signedURL := privateURL.String()
+		modify := func(req *http.Request) error {
+			req.Header.Set("Range", "bytes=0-")
+			return creds.SignRequest(req, time.Now())
 		}
-		result.Path = outputPath
-		result.Authenticated = true
-		return result, nil
-	}
+		tmp, result, _, signedErr := fetchAttempt(ctx, client, signedURL, outputPath, modify)
+		if signedErr == nil {
+			if renameErr := publishDownload(tmp, outputPath); renameErr != nil {
+				return DownloadResult{}, renameErr
+			}
+			result.Path = outputPath
+			result.Authenticated = true
+			return result, nil
+		}
+		lastErr = signedErr
+		lastSafeURL = signedURL
 
-	queryURL := privateURL
-	query := queryURL.Query()
-	query.Set("accessToken", creds.AccessToken())
-	queryURL.RawQuery = query.Encode()
-	tmp, result, _, queryErr := fetchAttempt(ctx, client, queryURL.String(), outputPath, nil)
-	if queryErr == nil {
-		if renameErr := publishDownload(tmp, outputPath); renameErr != nil {
-			return DownloadResult{}, renameErr
+		queryURL := *privateURL
+		query := queryURL.Query()
+		query.Set("accessToken", creds.AccessToken())
+		queryURL.RawQuery = query.Encode()
+		tmp, result, _, queryErr := fetchAttempt(ctx, client, queryURL.String(), outputPath, nil)
+		if queryErr == nil {
+			if renameErr := publishDownload(tmp, outputPath); renameErr != nil {
+				return DownloadResult{}, renameErr
+			}
+			result.Path = outputPath
+			result.Authenticated = true
+			return result, nil
 		}
-		result.Path = outputPath
-		result.Authenticated = true
-		return result, nil
+		lastErr = queryErr
+		if ctx.Err() != nil {
+			break
+		}
 	}
 	// Never include queryURL in the returned error: it contains the token.
-	var statusErr *downloadStatusError
-	if errors.As(queryErr, &statusErr) && statusErr != nil {
-		statusErr.URL = redactURL(signedURL)
+	return DownloadResult{}, sanitizeDownloadError(lastErr, lastSafeURL, creds.AccessToken())
+}
+
+func sanitizeDownloadError(err error, safeURL, accessToken string) error {
+	if err == nil {
+		return nil
 	}
-	// Both attempts failed; the browser-compatible error is clearest.
-	return DownloadResult{}, queryErr
+	var statusErr *downloadStatusError
+	if errors.As(err, &statusErr) && statusErr != nil {
+		statusErr.URL = redactURL(safeURL)
+		return err
+	}
+	if accessToken != "" && strings.Contains(err.Error(), accessToken) {
+		sanitized := strings.ReplaceAll(err.Error(), accessToken, "[REDACTED]")
+		sanitized = strings.ReplaceAll(sanitized, url.QueryEscape(accessToken), "[REDACTED]")
+		return fmt.Errorf("%s", sanitized)
+	}
+	return err
 }
 
 func isAuthStatus(status int) bool {
