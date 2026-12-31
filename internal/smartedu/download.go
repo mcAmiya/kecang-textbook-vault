@@ -85,8 +85,9 @@ func defaultPrivateURL(parsed *url.URL) error {
 }
 
 // assetMirrorURLs returns equivalent official CDN URLs in the order they
-// should be attempted. The r1 public node can reject requests with HTTP 403
-// while r2/r3 serve the same object, so r1 links are tried through r2 first.
+// should be attempted: the official URL we received first, then the other
+// numbered public nodes in official order (r1 → r2 → r3). This mirrors the
+// official catalog's node list without pinning r2 or r3 as the primary host.
 // Non-mirror hosts are returned unchanged.
 func assetMirrorURLs(parsed *url.URL) []*url.URL {
 	if parsed == nil {
@@ -97,11 +98,14 @@ func assetMirrorURLs(parsed *url.URL) []*url.URL {
 		u := *parsed
 		return []*url.URL{&u}
 	}
-	// r2 and r3 are known working mirrors; keep r3 first when it was the
-	// original host, otherwise prefer r2. The r1 node is never first.
-	order := []string{"2", "3", "1"}
-	if match[1] == "3" {
-		order = []string{"3", "2", "1"}
+	// Keep the supplied node first, then fall back through the remaining
+	// official numbering order. Never pin the primary download to r2/r3.
+	primary := match[1]
+	order := []string{primary}
+	for _, number := range []string{"1", "2", "3"} {
+		if number != primary {
+			order = append(order, number)
+		}
 	}
 	privacy := ""
 	if strings.Contains(strings.ToLower(parsed.Hostname()), "-private.") {

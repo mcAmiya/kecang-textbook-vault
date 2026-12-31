@@ -380,39 +380,39 @@ func TestAssetMirrorURLs(t *testing.T) {
 		want []string
 	}{
 		{
-			name: "r1 public tries working r2 and r3 before r1",
+			name: "r1 public keeps supplied order r1 r2 r3",
 			raw:  "https://r1-ndr.ykt.cbern.com.cn:8443/edu_product/a.pdf?x=1",
 			want: []string{
+				"https://r1-ndr.ykt.cbern.com.cn:8443/edu_product/a.pdf?x=1",
 				"https://r2-ndr.ykt.cbern.com.cn:8443/edu_product/a.pdf?x=1",
 				"https://r3-ndr.ykt.cbern.com.cn:8443/edu_product/a.pdf?x=1",
-				"https://r1-ndr.ykt.cbern.com.cn:8443/edu_product/a.pdf?x=1",
 			},
 		},
 		{
-			name: "r2 keeps original first",
+			name: "r2 keeps original first then official order",
 			raw:  "https://r2-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
 			want: []string{
 				"https://r2-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
-				"https://r3-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
 				"https://r1-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
+				"https://r3-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
 			},
 		},
 		{
-			name: "r3 keeps original first",
+			name: "r3 keeps original first then official order",
 			raw:  "https://r3-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
 			want: []string{
 				"https://r3-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
-				"https://r2-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
 				"https://r1-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
+				"https://r2-ndr.ykt.cbern.com.cn/edu_product/a.pdf",
 			},
 		},
 		{
 			name: "private host keeps private marker",
 			raw:  "https://r1-ndr-private.ykt.cbern.com.cn/edu_product/a.pdf",
 			want: []string{
+				"https://r1-ndr-private.ykt.cbern.com.cn/edu_product/a.pdf",
 				"https://r2-ndr-private.ykt.cbern.com.cn/edu_product/a.pdf",
 				"https://r3-ndr-private.ykt.cbern.com.cn/edu_product/a.pdf",
-				"https://r1-ndr-private.ykt.cbern.com.cn/edu_product/a.pdf",
 			},
 		},
 		{
@@ -483,7 +483,7 @@ func TestDownloadFallsBackFromRejectedR1ToWorkingMirror(t *testing.T) {
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("downloaded bytes = %q, %v", got, err)
 	}
-	if want := []string{"r2-ndr.ykt.cbern.com.cn", "r3-ndr.ykt.cbern.com.cn"}; len(hosts) != len(want) || hosts[0] != want[0] || hosts[1] != want[1] {
+	if want := []string{"r1-ndr.ykt.cbern.com.cn", "r2-ndr.ykt.cbern.com.cn", "r3-ndr.ykt.cbern.com.cn"}; len(hosts) != len(want) || hosts[0] != want[0] || hosts[1] != want[1] || hosts[2] != want[2] {
 		t.Fatalf("attempt hosts = %v, want %v", hosts, want)
 	}
 }
@@ -518,7 +518,10 @@ func TestDownloadFallsBackThroughPrivateMirrorsWhenAllPublicReject(t *testing.T)
 		t.Fatalf("result = %+v", result)
 	}
 	want := []string{
-		"r2-ndr.ykt.cbern.com.cn", "r3-ndr.ykt.cbern.com.cn", "r1-ndr.ykt.cbern.com.cn",
+		"r1-ndr.ykt.cbern.com.cn", "r2-ndr.ykt.cbern.com.cn", "r3-ndr.ykt.cbern.com.cn",
+		"r1-ndr-private.ykt.cbern.com.cn",
+		// r1-private rejects both the signed header and query fallback.
+		"r1-ndr-private.ykt.cbern.com.cn",
 		"r2-ndr-private.ykt.cbern.com.cn",
 	}
 	if len(hosts) != len(want) {
