@@ -102,6 +102,8 @@
   let loginBusy = false;
   let logoutBusy = false;
   let downloadBusy = false;
+  let pendingDownloadEntries = null;
+  let pendingDownloadTimer = 0;
   let batchFeedback = "";
   let toastTimer = 0;
 
@@ -445,7 +447,7 @@
     if (need > 0) {
       if (auth.logged_in) note = `其中 ${need} 项需要登录，取回前会再次校验官方登录状态。`;
       else if (auth.check_failed) note = `其中 ${need} 项需要登录，但暂时无法验证登录状态。`;
-      else note = `其中 ${need} 项需要登录，取回前请先登录官方账号。`;
+      else note = `其中 ${need} 项需要登录；点击取回后会自动弹出二维码，登录成功即继续下载。`;
     } else if (count > 0) {
       note = "全部为公开版本，可直接从官方地址取回。";
     }
@@ -612,7 +614,7 @@
     updateBatchBar();
   }
 
-  function versionDetailHTML(option) {
+  function versionDetailHTML(book, option) {
     const stateClass = option.public ? "current" : "";
     const publicText = option.public ? "可直取" : "需登录";
     const when = option.kind === "history" ? `对象时间 ${formatDateTime(option.upstream_updated_at)}` : `官方更新时间 ${formatDateTime(option.upstream_updated_at)}`;
@@ -622,7 +624,10 @@
         <p class="version-id">${esc(option.file_name || "文件名未知")}</p>
         <p class="version-id">${esc(formatSize(option.upstream_size))} · MD5 ${esc(option.upstream_md5 || "未提供")} · ${esc(when)} · ${option.origin === "backfill" ? "历史补录" : option.kind === "history" ? "同步发现" : "官方当前版本"}</p>
       </div>
-      <div class="version-actions"><span>${option.kind === "history" ? "历史快照" : "当前快照"}</span></div>
+      <div class="version-actions">
+        <span>${option.kind === "history" ? "历史快照" : "当前快照"}</span>
+        <button class="version-take" type="button" data-take-book="${esc(book.id)}" data-take-version="${esc(option.key)}">取回此版本</button>
+      </div>
     </div>`;
   }
 
@@ -641,7 +646,7 @@
       field("资源 ID", book.id, true),
       field("当前官方文件名", current ? current.file_name : "暂无当前版本", true),
     ].join("");
-    const versions = (book.options || []).map(versionDetailHTML).join("");
+    const versions = (book.options || []).map((option) => versionDetailHTML(book, option)).join("");
     return `<button class="dialog-close" id="detail-close" type="button" aria-label="关闭版本详情">×</button>
       <div class="detail-top">
         <div class="detail-cover${cover ? "" : " no-cover"}">${cover ? `<img src="${esc(cover)}" alt="${esc(book.title)} 封面" referrerpolicy="no-referrer">` : ""}<span class="cover-fallback"><span>${esc(book.subject)}</span><small>电子教材</small></span></div>
@@ -653,10 +658,10 @@
       </div>
       <dl class="detail-grid">${fields}</dl>
       <div class="detail-actions">
-        <a class="button button-primary" href="${esc(officialPageURL(book.id))}" target="_blank" rel="noopener">打开官方页面 ↗</a>
+        <a class="button button-outline" href="${esc(officialPageURL(book.id))}" target="_blank" rel="noopener">查看官方页面（备选） ↗</a>
         <button class="button button-outline" type="button" data-copy-id="${esc(book.id)}">复制资源 ID</button>
       </div>
-      <h3 class="detail-section-title">官方版本 <small>${(book.options || []).length} 个 · 请在目录行中勾选要取回的版本</small></h3>
+      <h3 class="detail-section-title">官方版本 <small>${(book.options || []).length} 个 · 点击“取回此版本”直接下载；未登录时扫码后会自动继续</small></h3>
       <div class="version-list">${versions || `<p class="version-note">暂无版本记录。</p>`}</div>
       <p class="version-note">历史版本可能已被官方替换或删除，是否仍能取回以官方返回为准。取回时文件直接从官方地址保存到本机，不经过仓库或第三方。</p>`;
   }
@@ -730,6 +735,8 @@
   function renderAuth() {
     const logged = Boolean(auth.logged_in && auth.user);
     const user = auth.user || {};
+    const loginPurpose = byId("login-purpose");
+    if (loginPurpose) loginPurpose.hidden = logged || !pendingDownloadEntries;
     const accountButton = byId("account-button");
     accountButton.classList.toggle("is-logged-in", logged);
     byId("account-name").textContent = "登录";
@@ -771,6 +778,7 @@
       renderAuth();
       if (auth.logged_in) {
         reauthPrompted = false;
+        schedulePendingDownloadResume();
       } else if (auth.reauth_required && !reauthPrompted) {
         reauthPrompted = true;
         batchFeedback = (auth.login && auth.login.message) || "官方登录已过期或已失效，请重新扫码登录。";
@@ -1307,6 +1315,7 @@
       window.clearTimeout(pollTimer);
       pollTimer = 0;
       reauthPrompted = false;
+      clearPendingDownload();
       auth = { logged_in: false, user: undefined, check_failed: false, reauth_required: false, login: { status: "idle", message: "已退出登录，请重新扫码。" } };
       showToast("已退出登录，本机凭据已删除。");
     } catch (error) {
@@ -1327,6 +1336,46 @@
     } else {
       dialog.setAttribute("open", "");
     }
+  }
+
+  function clearPendingDownload() {
+    pendingDownloadEntries = null;
+    window.clearTimeout(pendingDownloadTimer);
+    pendingDownloadTimer = 0;
+  }
+
+  function schedulePendingDownloadResume() {
+    if (!pendingDownloadEntries || !auth.logged_in) return;
+    window.clearTimeout(pendingDownloadTimer);
+    pendingDownloadTimer = window.setTimeout(() => {
+      pendingDownloadTimer = 0;
+      resumePendingDownload();
+    }, 0);
+  }
+
+  async function resumePendingDownload() {
+    const entries = pendingDownloadEntries;
+    if (!entries || !auth.logged_in) return;
+    pendingDownloadEntries = null;
+    const dialog = byId("account-dialog");
+    if (dialog && dialog.open) dialog.close();
+    batchFeedback = "登录成功，正在继续取回刚才选择的版本…";
+    updateBatchBar();
+    await downloadEntries(entries);
+  }
+
+  function beginLoginForDownload(entries, message) {
+    if (!entries.length) return;
+    pendingDownloadEntries = entries.map((entry) => ({ ...entry }));
+    batchFeedback = message;
+    updateBatchBar();
+    if (auth.logged_in) {
+      schedulePendingDownloadResume();
+      return;
+    }
+    openAccountDialog();
+    const status = auth.login && auth.login.status;
+    if (!["starting", "waiting", "scanned"].includes(status)) startLogin();
   }
 
   /* ---------- download flow ---------- */
@@ -1362,9 +1411,8 @@
     }
   }
 
-  async function downloadSelected() {
-    if (downloadBusy || selected.size === 0) return;
-    const entries = [...selected.values()];
+  async function downloadEntries(entries) {
+    if (downloadBusy || !entries.length) return;
     const items = entries.map((entry) => ({ book_id: entry.bookId, version: entry.version }));
     const needAuth = entries.some((entry) => !entry.public);
     downloadBusy = true;
@@ -1379,13 +1427,17 @@
           return;
         }
         if (!current.logged_in) {
-          batchFeedback = current.reauth_required
+          const message = current.reauth_required
             ? "官方登录已过期或已失效，请重新扫码登录后再取回。"
             : current.check_failed
               ? "暂时无法验证官方登录状态，本次没有下载任何文件，请稍后重试。"
               : "所选版本需要登录官方账号，请先用官方 App 扫码登录后再取回。";
-          updateBatchBar();
-          if (!current.check_failed) openAccountDialog();
+          if (current.check_failed) {
+            batchFeedback = message;
+            updateBatchBar();
+          } else {
+            beginLoginForDownload(entries, message);
+          }
           return;
         }
       }
@@ -1407,10 +1459,17 @@
       try { data = await response.json(); } catch (_) { /* handled below */ }
       if (!response.ok) {
         if (response.status === 401) {
-          await refreshAuth();
-          batchFeedback = data.error || "官方登录已失效，请重新扫码登录后再取回。";
-          updateBatchBar();
-          openAccountDialog();
+          const current = await refreshAuth();
+          const message = data.error || "官方登录已失效，请重新扫码登录后再取回。";
+          if (current && current.check_failed) {
+            batchFeedback = "暂时无法验证官方登录状态，本次没有下载任何文件，请稍后重试。";
+            updateBatchBar();
+          } else if (current) {
+            beginLoginForDownload(entries, message);
+          } else {
+            batchFeedback = message;
+            updateBatchBar();
+          }
         } else if (response.status === 503) {
           await refreshAuth();
           batchFeedback = data.error || "暂时无法验证官方登录状态，本次没有下载任何文件，请稍后重试。";
@@ -1427,15 +1486,20 @@
           selected.delete(optionKey(items[index].book_id, items[index].version));
         }
       });
+      const remaining = entries.filter((entry, index) => !(results[index] && results[index].ok));
       batchFeedback = "";
       renderBooks();
       renderSelectionPanel();
       updateBatchBar();
-      if (data.reauth_required) {
-        await refreshAuth();
-        batchFeedback = data.auth_error || "官方登录已过期或已失效，请重新扫码登录后再取回剩余版本。";
-        updateBatchBar();
-        if (!byId("account-dialog").open) openAccountDialog();
+      if (data.reauth_required && remaining.length) {
+        const current = await refreshAuth();
+        const message = data.auth_error || "官方登录已过期或已失效，请重新扫码登录后再取回剩余版本。";
+        if (current && !current.check_failed) {
+          beginLoginForDownload(remaining, message);
+        } else {
+          batchFeedback = message;
+          updateBatchBar();
+        }
         if (results.some((result) => result && result.ok)) {
           showToast("已取回部分文件；官方登录已失效，请重新扫码后再取回剩余版本。");
         }
@@ -1446,6 +1510,11 @@
       downloadBusy = false;
       updateBatchBar();
     }
+  }
+
+  async function downloadSelected() {
+    if (downloadBusy || selected.size === 0) return;
+    await downloadEntries([...selected.values()]);
   }
 
   async function openResultFolder() {
@@ -1572,6 +1641,21 @@
         byId("detail-dialog").close();
         return;
       }
+      const takeVersion = event.target.closest("[data-take-version]");
+      if (takeVersion) {
+        const book = findBook(takeVersion.dataset.takeBook);
+        const option = book && findOption(book, takeVersion.dataset.takeVersion);
+        if (!book || !option) return;
+        byId("detail-dialog").close();
+        await downloadEntries([{
+          bookId: book.id,
+          version: option.key,
+          title: book.title,
+          label: option.label,
+          public: Boolean(option.public),
+        }]);
+        return;
+      }
       const target = event.target.closest("[data-copy-id]");
       if (!target) return;
       const id = target.dataset.copyId;
@@ -1623,6 +1707,12 @@
     byId("account-close").addEventListener("click", () => byId("account-dialog").close());
     byId("account-dialog").addEventListener("click", (event) => {
       if (event.target === byId("account-dialog")) byId("account-dialog").close();
+    });
+    byId("account-dialog").addEventListener("close", () => {
+      if (!pendingDownloadEntries) return;
+      clearPendingDownload();
+      batchFeedback = "已取消扫码登录，本次没有下载任何文件。";
+      updateBatchBar();
     });
     byId("login-button").addEventListener("click", startLogin);
     byId("logout-button").addEventListener("click", logout);

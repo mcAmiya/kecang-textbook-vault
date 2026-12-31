@@ -635,7 +635,7 @@ func (a *App) handleDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		if !outcome.loggedIn {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
-				"code": "login_required", "error": "所选版本需要登录官方账号，请先在本页右上角扫码登录后再取回",
+				"code": "login_required", "error": "所选版本需要登录官方账号，请扫码登录；登录成功后会自动继续下载",
 			})
 			return
 		}
