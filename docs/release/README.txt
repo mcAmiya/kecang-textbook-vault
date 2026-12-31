@@ -46,3 +46,10 @@ https://github.com/mcAmiya/kecang-textbook-vault
 课迹在线目录：https://mcAmiya.github.io/keji-textbook-index/
 
 本项目为非官方工具，不托管 PDF。历史对象能否取回由官方决定。
+
+许可证
+------
+课藏以 GNU General Public License v3.0（GPL-3.0-only）发布。
+完整条款见压缩包内的 LICENSE：https://www.gnu.org/licenses/gpl-3.0.txt
+项目主页：https://github.com/mcAmiya/kecang-textbook-vault
+教材内容、官方平台标识与第三方素材不因 GPLv3 而被重新授权。

@@ -122,10 +122,11 @@ jobs:
             -ldflags "-s -w -X main.version=${GITHUB_REF_NAME} -X main.defaultCatalogURL=${CATALOG_URL} -X main.defaultUpdateURL=${UPDATE_URL} -X main.defaultUpdateRepository=${UPDATE_REPOSITORY}" \
             -o "dist/${name}/kecang${{ matrix.ext }}" ./local-app
           cp docs/release/README.txt "dist/${name}/README.txt"
+          cp LICENSE "dist/${name}/LICENSE"
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            (cd "dist/${name}" && zip -q "../${name}.zip" "kecang${{ matrix.ext }}" README.txt)
+            (cd "dist/${name}" && zip -q "../${name}.zip" "kecang${{ matrix.ext }}" README.txt LICENSE)
           else
-            tar -C "dist/${name}" -czf "dist/${name}.tar.gz" "kecang" README.txt
+            tar -C "dist/${name}" -czf "dist/${name}.tar.gz" "kecang" README.txt LICENSE
           fi
 
       - uses: actions/upload-artifact@v7
